@@ -3,7 +3,9 @@
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 WORKDIR /app
 
@@ -12,7 +14,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN python -m pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cu124 \
+        "torch==2.6.0" \
+    && python -m pip install --no-cache-dir -r requirements.txt \
+    && python -c "import torch; assert torch.version.cuda is not None, 'CUDA-enabled PyTorch is required'; print(f'PyTorch {torch.__version__} with CUDA {torch.version.cuda}')"
 
 COPY database.py inference.py logger.py main.py s3_storage.py ./
 
