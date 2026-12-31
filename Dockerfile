@@ -20,7 +20,7 @@ RUN python -m pip install --no-cache-dir \
     && python -m pip install --no-cache-dir -r requirements.txt \
     && python -c "import torch; assert torch.version.cuda is not None, 'CUDA-enabled PyTorch is required'; print(f'PyTorch {torch.__version__} with CUDA {torch.version.cuda}')"
 
-COPY database.py inference.py logger.py main.py s3_storage.py ./
+COPY categories.schema.json database.py inference.py logger.py main.py s3_storage.py ./
 
 ARG MODEL_S3_PATH
 ARG AWS_REGION

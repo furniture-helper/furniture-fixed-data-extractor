@@ -9,10 +9,13 @@ from typing import cast
 from unittest.mock import MagicMock, patch
 
 from inference import (
+    CATEGORY_TAXONOMY,
     CausalModel,
     ModelS3Client,
+    OUTPUT_SCHEMA_JSON,
     ProductExtractor,
     Tokenizer,
+    SYSTEM_PROMPT,
     _ensure_adapter,
     _ensure_base_model,
     parse_product_response,
@@ -42,6 +45,11 @@ class FakeTokenizer:
     padding_side = "right"
     chat_template = None
 
+    def __init__(self) -> None:
+        self.template_calls: list[
+            tuple[list[dict[str, str]], bool, bool]
+        ] = []
+
     def __call__(
         self, text: list[str], *, return_tensors: str, padding: bool
     ) -> FakeBatch:
@@ -54,6 +62,9 @@ class FakeTokenizer:
         tokenize: bool,
         add_generation_prompt: bool,
     ) -> str:
+        self.template_calls.append(
+            (_conversation, tokenize, add_generation_prompt)
+        )
         return ""
 
     def batch_decode(
@@ -70,11 +81,13 @@ class FakeModel:
         self.fail_multi_page_batches = fail_multi_page_batches
         self.next_response = 0
         self.batch_sizes: list[int] = []
+        self.generation_kwargs: list[dict[str, object]] = []
 
     def eval(self) -> None:
         pass
 
     def generate(self, **kwargs: object) -> FakeTensor:
+        self.generation_kwargs.append(kwargs)
         input_ids = cast(FakeTensor, kwargs["input_ids"])
         count = input_ids.shape[0]
         self.batch_sizes.append(count)
@@ -85,12 +98,89 @@ class FakeModel:
         return FakeTensor((count, 1), responses)
 
 
+class PromptConstructionTests(unittest.TestCase):
+    def test_schema_and_taxonomy_are_built_from_categories_file(self) -> None:
+        schema_path = Path(__file__).parent.parent / "categories.schema.json"
+        source = cast(
+            dict[str, object],
+            json.loads(schema_path.read_text(encoding="utf-8")),
+        )
+        categories = cast(list[dict[str, object]], source["categories"])
+        category_labels = [cast(str, category["category"]) for category in categories]
+        subcategory_labels = list(
+            dict.fromkeys(
+                subcategory
+                for category in categories
+                for subcategory in cast(list[str], category["subcategories"])
+            )
+        )
+
+        output_schema = cast(dict[str, object], json.loads(OUTPUT_SCHEMA_JSON))
+        properties = cast(dict[str, object], output_schema["properties"])
+        self.assertEqual(
+            list(properties),
+            [
+                "product_name",
+                "product_category",
+                "product_subcategory",
+                "image_url",
+                "brand",
+                "attributes",
+            ],
+        )
+        for field in (
+            "product_name",
+            "product_category",
+            "product_subcategory",
+            "image_url",
+            "brand",
+        ):
+            self.assertEqual(
+                cast(dict[str, object], properties[field])["type"],
+                "string",
+            )
+        self.assertEqual(
+            cast(dict[str, object], properties["product_category"])["enum"],
+            category_labels,
+        )
+        self.assertEqual(
+            cast(dict[str, object], properties["product_subcategory"])["enum"],
+            subcategory_labels,
+        )
+        self.assertEqual(
+            output_schema["required"],
+            [
+                "product_name",
+                "product_category",
+                "product_subcategory",
+                "image_url",
+                "brand",
+                "attributes",
+            ],
+        )
+        self.assertEqual(
+            properties["attributes"],
+            {"type": "object", "additionalProperties": True},
+        )
+        self.assertFalse(output_schema["additionalProperties"])
+
+        expected_taxonomy = "\n".join(
+            f"- {category['category']}: "
+            f"{', '.join(cast(list[str], category['subcategories']))}"
+            for category in categories
+        )
+        self.assertEqual(CATEGORY_TAXONOMY, expected_taxonomy)
+        self.assertIn(OUTPUT_SCHEMA_JSON, SYSTEM_PROMPT)
+        self.assertIn(CATEGORY_TAXONOMY, SYSTEM_PROMPT)
+
+
 class ProductResponseTests(unittest.TestCase):
     def test_maps_training_schema_and_converts_empty_values_to_null(self) -> None:
         response = json.dumps(
             {
                 "product_name": "Chair",
-                "product_category": "Furniture",
+                "product_category": "Furniture & Bedding",
+                "product_subcategory": "Sofas & Chairs",
                 "image_url": "",
                 "brand": "Example",
                 "attributes": {},
@@ -102,7 +192,8 @@ class ProductResponseTests(unittest.TestCase):
             {
                 "name": "Chair",
                 "image_url": None,
-                "category": "Furniture",
+                "category": "Furniture & Bedding",
+                "subcategory": "Sofas & Chairs",
                 "brand": "Example",
                 "attributes": None,
             },
@@ -115,6 +206,7 @@ class ProductResponseTests(unittest.TestCase):
                 "name": None,
                 "image_url": None,
                 "category": None,
+                "subcategory": None,
                 "brand": None,
                 "attributes": None,
             },
@@ -127,9 +219,10 @@ class ProductResponseTests(unittest.TestCase):
                 json.dumps({"product_name": "Second"}),
             ]
         )
+        tokenizer = FakeTokenizer()
         extractor = ProductExtractor(
             cast(CausalModel, model),
-            cast(Tokenizer, FakeTokenizer()),
+            cast(Tokenizer, tokenizer),
             batch_size=2,
         )
         pages: list[PageContent] = [
@@ -144,6 +237,41 @@ class ProductResponseTests(unittest.TestCase):
             [result["name"] for result in results],
             ["First", "Second"],
         )
+        self.assertEqual(
+            tokenizer.template_calls,
+            [
+                (
+                    [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Page URL: https://shop.example/first\n\n"
+                                "Cleaned HTML:\n<p>First</p>"
+                            ),
+                        },
+                    ],
+                    False,
+                    True,
+                ),
+                (
+                    [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Page URL: https://shop.example/second\n\n"
+                                "Cleaned HTML:\n<p>Second</p>"
+                            ),
+                        },
+                    ],
+                    False,
+                    True,
+                ),
+            ],
+        )
+        self.assertEqual(model.generation_kwargs[0]["max_new_tokens"], 512)
+        self.assertIs(model.generation_kwargs[0]["do_sample"], False)
 
     def test_retries_failed_batch_per_page(self) -> None:
         model = FakeModel(

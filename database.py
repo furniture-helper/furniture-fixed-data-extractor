@@ -25,6 +25,7 @@ class ProductUpsertParameters(TypedDict):
     name: str | None
     image_url: str | None
     category: str | None
+    subcategory: str | None
     brand: str | None
     attributes: JSONValue
 
@@ -53,13 +54,15 @@ LIMIT :limit
 
 UPSERT_PRODUCT_SQL = """
 INSERT INTO {schema}.products_fixed_data
-    (url, name, image_url, category, brand, attributes, last_inferred_at)
+    (url, name, image_url, category, subcategory, brand, attributes, last_inferred_at)
 VALUES
-    (:url, :name, :image_url, :category, :brand, :attributes, CURRENT_TIMESTAMP)
+    (:url, :name, :image_url, :category, :subcategory, :brand, :attributes,
+     CURRENT_TIMESTAMP)
 ON CONFLICT (url) DO UPDATE SET
     name = EXCLUDED.name,
     image_url = EXCLUDED.image_url,
     category = EXCLUDED.category,
+    subcategory = EXCLUDED.subcategory,
     brand = EXCLUDED.brand,
     attributes = EXCLUDED.attributes,
     last_inferred_at = CURRENT_TIMESTAMP,
@@ -151,6 +154,7 @@ class ProductDatabase:
         name: str | None = None,
         image_url: str | None = None,
         category: str | None = None,
+        subcategory: str | None = None,
         brand: str | None = None,
         attributes: JSONValue = None,
     ) -> None:
@@ -160,6 +164,7 @@ class ProductDatabase:
             "name": name,
             "image_url": image_url,
             "category": category,
+            "subcategory": subcategory,
             "brand": brand,
             "attributes": attributes,
         }

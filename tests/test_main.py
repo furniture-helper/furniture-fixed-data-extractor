@@ -33,7 +33,8 @@ class MainTests(unittest.TestCase):
             {
                 "name": "Chair",
                 "image_url": "https://shop.example/chair.jpg",
-                "category": "Furniture",
+                "category": "Furniture & Bedding",
+                "subcategory": "Sofas & Chairs",
                 "brand": "Example",
                 "attributes": {"color": "blue"},
             }
@@ -55,7 +56,8 @@ class MainTests(unittest.TestCase):
             "https://shop.example/item",
             name="Chair",
             image_url="https://shop.example/chair.jpg",
-            category="Furniture",
+            category="Furniture & Bedding",
+            subcategory="Sofas & Chairs",
             brand="Example",
             attributes={"color": "blue"},
         )

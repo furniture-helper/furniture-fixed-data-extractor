@@ -56,10 +56,15 @@ class ProductDatabaseTests(unittest.TestCase):
     def test_upserts_null_fields_and_updates_inference_timestamp(self) -> None:
         connection = self.engine.begin.return_value.__enter__.return_value
 
-        self.database.upsert_product("https://shop.example/item", attributes={"color": "blue"})
+        self.database.upsert_product(
+            "https://shop.example/item",
+            subcategory="Sofas & Chairs",
+            attributes={"color": "blue"},
+        )
 
         query, parameters = connection.execute.call_args.args
         self.assertIn("ON CONFLICT (url) DO UPDATE", str(query))
+        self.assertIn("subcategory = EXCLUDED.subcategory", str(query))
         self.assertIn("last_inferred_at = CURRENT_TIMESTAMP", str(query))
         self.assertEqual(
             parameters,
@@ -68,6 +73,7 @@ class ProductDatabaseTests(unittest.TestCase):
                 "name": None,
                 "image_url": None,
                 "category": None,
+                "subcategory": "Sofas & Chairs",
                 "brand": None,
                 "attributes": {"color": "blue"},
             },

@@ -1,0 +1,165 @@
+{
+  "categories": [
+    {
+      "category": "Computers & IT",
+      "subcategories": [
+        "Laptops",
+        "Desktops",
+        "PC Components",
+        "Monitors",
+        "Storage",
+        "Peripherals",
+        "Printers & Supplies",
+        "Networking"
+      ]
+    },
+    {
+      "category": "Mobile & Wearables",
+      "subcategories": [
+        "Smartphones",
+        "Tablets",
+        "Smartwatches & Fitness Bands",
+        "Cases & Screen Protectors",
+        "Chargers, Cables & Adapters",
+        "Power Banks"
+      ]
+    },
+    {
+      "category": "TV, Audio & Imaging",
+      "subcategories": [
+        "Televisions & Streaming Devices",
+        "Game Consoles",
+        "Speakers",
+        "Headphones & Earbuds",
+        "Microphones",
+        "Cameras",
+        "CCTV & Security Cameras"
+      ]
+    },
+    {
+      "category": "Home Appliances",
+      "subcategories": [
+        "Refrigerators & Freezers",
+        "Washing Machines & Dishwashers",
+        "Air Conditioners, Fans & Heaters",
+        "Cooking Appliances",
+        "Small Kitchen Appliances",
+        "Vacuums & Cleaning Appliances"
+      ]
+    },
+    {
+      "category": "Furniture & Bedding",
+      "subcategories": [
+        "Beds & Bedroom Sets",
+        "Sofas & Chairs",
+        "Desks & Tables",
+        "Wardrobes & Storage Furniture",
+        "Mattresses",
+        "Bedding & Linens"
+      ]
+    },
+    {
+      "category": "Home, Kitchen & Household",
+      "subcategories": [
+        "Cookware & Tableware",
+        "Kitchen Storage & Organization",
+        "Lighting & Decor",
+        "Bathroom & Plumbing",
+        "Cleaning Supplies",
+        "Household Utilities"
+      ]
+    },
+    {
+      "category": "Fashion & Accessories",
+      "subcategories": [
+        "Clothing",
+        "Footwear",
+        "Bags & Wallets",
+        "Watches",
+        "Jewelry",
+        "Fashion Accessories"
+      ]
+    },
+    {
+      "category": "Beauty & Personal Care",
+      "subcategories": [
+        "Skincare & Cosmetics",
+        "Hair Care & Styling",
+        "Grooming",
+        "Oral Care",
+        "Fragrances & Deodorants"
+      ]
+    },
+    {
+      "category": "Health & Nutrition",
+      "subcategories": [
+        "Vitamins & Supplements",
+        "Sports Nutrition",
+        "Health Monitoring Devices"
+      ]
+    },
+    {
+      "category": "Food & Beverages",
+      "subcategories": [
+        "Pantry Goods & Spices",
+        "Packaged Foods & Snacks",
+        "Beverages"
+      ]
+    },
+    {
+      "category": "Baby, Kids & Toys",
+      "subcategories": [
+        "Toys & Plush",
+        "Games",
+        "Baby Products",
+        "Kids' Activity Products",
+        "Kids' Feeding Products"
+      ]
+    },
+    {
+      "category": "Sports, Fitness & Outdoors",
+      "subcategories": [
+        "Fitness Equipment",
+        "Sporting Goods",
+        "Outdoor & Camping Gear"
+      ]
+    },
+    {
+      "category": "Automotive & Mobility",
+      "subcategories": [
+        "Vehicle Oils & Fluids",
+        "Vehicle Care & Maintenance",
+        "Car Accessories",
+        "Scooters & Mobility Products"
+      ]
+    },
+    {
+      "category": "Tools, Hardware & Home Improvement",
+      "subcategories": [
+        "Hand & Power Tools",
+        "Electrical Products",
+        "Plumbing Products",
+        "Pumps",
+        "Building Materials & Fixtures"
+      ]
+    },
+    {
+      "category": "Office, School & Business",
+      "subcategories": [
+        "Stationery & Office Supplies",
+        "POS Equipment",
+        "Barcode Scanners",
+        "Smartboards & Business Displays",
+        "Office Equipment"
+      ]
+    },
+    {
+      "category": "Other / Needs Review",
+      "subcategories": [
+        "Unclear Product Title",
+        "Non-Product Landing Page",
+        "Missing Product Name"
+      ]
+    }
+  ]
+}

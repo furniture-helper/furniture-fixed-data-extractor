@@ -42,6 +42,7 @@ def main() -> None:
                 "name": None,
                 "image_url": None,
                 "category": None,
+                "subcategory": None,
                 "brand": None,
                 "attributes": None,
             }
@@ -75,6 +76,7 @@ def main() -> None:
                 name=result["name"],
                 image_url=result["image_url"],
                 category=result["category"],
+                subcategory=result["subcategory"],
                 brand=result["brand"],
                 attributes=result["attributes"],
             )

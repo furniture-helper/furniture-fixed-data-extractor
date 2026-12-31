@@ -16,20 +16,112 @@ from s3_storage import PageContent
 
 BASE_MODEL_NAME = "inference-net/Schematron-8B"
 MODEL_CACHE_DIR = Path(".model")
-SYSTEM_PROMPT = """Extract product details from the supplied e-commerce page.
+
+
+class CategoryDefinition(TypedDict):
+    category: str
+    subcategories: list[str]
+
+
+def _load_categories(path: Path) -> list[CategoryDefinition]:
+    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Category schema must be a JSON object")
+
+    categories_value = cast(dict[object, object], raw).get("categories")
+    if not isinstance(categories_value, list):
+        raise ValueError("Category schema must contain a categories list")
+
+    categories: list[CategoryDefinition] = []
+    for raw_category in cast(list[object], categories_value):
+        if not isinstance(raw_category, dict):
+            raise ValueError("Each category schema entry must be an object")
+        category_object = cast(dict[object, object], raw_category)
+        category = category_object.get("category")
+        subcategories_value = category_object.get("subcategories")
+        if not isinstance(category, str):
+            raise ValueError("Each category schema entry must have a string category")
+        if not isinstance(subcategories_value, list):
+            raise ValueError(
+                "Each category schema entry must have a subcategories list"
+            )
+
+        subcategories: list[str] = []
+        for subcategory in cast(list[object], subcategories_value):
+            if not isinstance(subcategory, str):
+                raise ValueError("Category subcategory labels must be strings")
+            subcategories.append(subcategory)
+        categories.append({"category": category, "subcategories": subcategories})
+
+    return categories
+
+
+def _build_prompt_values(
+    categories: Sequence[CategoryDefinition],
+) -> tuple[str, str]:
+    category_labels = [category["category"] for category in categories]
+    subcategory_labels = list(
+        dict.fromkeys(
+            subcategory
+            for category in categories
+            for subcategory in category["subcategories"]
+        )
+    )
+    schema: dict[str, object] = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "product_name": {"type": "string"},
+            "product_category": {"type": "string", "enum": category_labels},
+            "product_subcategory": {
+                "type": "string",
+                "enum": subcategory_labels,
+            },
+            "image_url": {"type": "string"},
+            "brand": {"type": "string"},
+            "attributes": {"type": "object", "additionalProperties": True},
+        },
+        "required": [
+            "product_name",
+            "product_category",
+            "product_subcategory",
+            "image_url",
+            "brand",
+            "attributes",
+        ],
+        "additionalProperties": False,
+    }
+    output_schema_json = json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
+    category_taxonomy = "\n".join(
+        f"- {category['category']}: {', '.join(category['subcategories'])}"
+        for category in categories
+    )
+    return output_schema_json, category_taxonomy
+
+
+OUTPUT_SCHEMA_JSON, CATEGORY_TAXONOMY = _build_prompt_values(
+    _load_categories(Path(__file__).with_name("categories.schema.json"))
+)
+SYSTEM_PROMPT = f"""Extract product details and taxonomy labels from the supplied e-commerce page.
 Return only one valid JSON object that conforms to this JSON Schema:
-{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"product_name":{"type":"string"},"product_category":{"type":"string"},"image_url":{"type":"string"},"brand":{"type":"string"},"attributes":{"type":"object","additionalProperties":true}},"required":["product_name","product_category","image_url","brand","attributes"],"additionalProperties":false}
-Copy the product name, product category, image URL, brand, and attribute values exactly as they
-appear in the page. Do not normalize, translate, infer, resolve, or reformat
-them. Keep attribute keys unchanged. Use an empty string for a string field
-that is not present and an empty object when no attributes are present. Do not
-include markdown or explanations."""
+{OUTPUT_SCHEMA_JSON}
+Classify the product into exactly one product_category and a matching
+product_subcategory using the exact labels in this taxonomy:
+{CATEGORY_TAXONOMY}
+The subcategory must be listed under the selected category. Base this
+classification on the product information; do not copy category labels from
+page text. Copy product_name, image_url, brand, and attribute values from the
+page without normalizing, translating, or reformatting them. Keep attribute
+keys unchanged. Use an empty string for a string field that is not present and
+an empty object when no attributes are present. Do not include markdown or
+explanations."""
 
 
 class ProductResult(TypedDict):
     name: str | None
     image_url: str | None
     category: str | None
+    subcategory: str | None
     brand: str | None
     attributes: JSONValue
 
@@ -75,7 +167,6 @@ class Tokenizer(Protocol):
     pad_token: str | None
     pad_token_id: int | None
     padding_side: str
-    chat_template: str | None
 
     def __call__(
         self, text: list[str], *, return_tensors: str, padding: bool
@@ -99,6 +190,7 @@ def _empty_result() -> ProductResult:
         "name": None,
         "image_url": None,
         "category": None,
+        "subcategory": None,
         "brand": None,
         "attributes": None,
     }
@@ -148,6 +240,7 @@ def parse_product_response(response: str) -> ProductResult:
         "product_name": "name",
         "image_url": "image_url",
         "product_category": "category",
+        "product_subcategory": "subcategory",
         "brand": "brand",
     }
     for model_key, result_key in string_fields.items():
@@ -275,7 +368,7 @@ class ProductExtractor:
         tokenizer: Tokenizer,
         *,
         batch_size: int,
-        max_new_tokens: int = 1024,
+        max_new_tokens: int = 512,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
@@ -325,16 +418,17 @@ class ProductExtractor:
             batch_size=batch_size,
         )
 
-    def _format_prompt(self, html: str) -> str:
+    def _format_prompt(self, url: str, content: str) -> str:
         messages: list[ChatMessage] = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"HTML page:\n{html}"},
+            {
+                "role": "user",
+                "content": f"Page URL: {url}\n\nCleaned HTML:\n{content}",
+            },
         ]
-        if self.tokenizer.chat_template:
-            return self.tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
-            )
-        return f"{SYSTEM_PROMPT}\n\nHTML page:\n{html}\n\n"
+        return self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
 
     def _generate(self, prompts: list[str]) -> list[str]:
         tokenized = self.tokenizer(
@@ -360,7 +454,10 @@ class ProductExtractor:
 
         for offset in range(0, len(valid_pages), self.batch_size):
             batch = valid_pages[offset : offset + self.batch_size]
-            prompts = [self._format_prompt(cast(str, page["html"])) for page in batch]
+            prompts = [
+                self._format_prompt(page["url"], cast(str, page["html"]))
+                for page in batch
+            ]
             try:
                 responses = self._generate(prompts)
                 if len(responses) != len(batch):
