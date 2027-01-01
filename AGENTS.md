@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-This project processes minimized product-page HTML from S3, extracts structured product data with a fine-tuned `inference-net/Schematron-8B` model, and writes the results to PostgreSQL. The project deliverable is a Docker image suitable for later use with AWS Batch. Deploying or configuring AWS Batch is out of scope.
+This project processes minimized product-page HTML from S3, extracts structured product data with a fine-tuned `inference-net/Schematron-3B` model served by vLLM with BitsAndBytes 4-bit quantization, and writes the results to PostgreSQL. The project deliverable is a Docker image suitable for later use with AWS Batch. Deploying or configuring AWS Batch is out of scope.
 
 Use `prompt.md` as the detailed source of requirements. Do not assume a language, framework, inference runtime, batch size, or deployment configuration that the requirements do not specify.
 
@@ -11,7 +11,7 @@ Use `prompt.md` as the detailed source of requirements. Do not assume a language
 - The authoritative classification table name is `public.page_classifications`.
 - Process URLs that have a row in `page_classifications` and `minimized_pages`, and do not yet have a row in `products_fixed_data`.
 - Read the HTML object's S3 key from `minimized_pages.s3_key`, and the object from `MINIMIZED_HTML_BUCKET_NAME`. Do not substitute `page_classifications.s3_key`.
-- The requirements do not specify filtering on `page_classifications.type`; do not add a type filter without an explicit request.
+- Only process pages with `page_classifications.type = 'product'`; the model was trained on product pages only.
 
 ## Database
 
@@ -36,9 +36,16 @@ The database schema shown in `prompt.md` is under `public`; `PG_SCHEMA` supplies
 ## Model and extraction behavior
 
 - Download the model archive from the S3 location in `MODEL_S3_PATH`. The archive contains a LoRA adapter, not a standalone model.
-- Load the adapter together with the base model `inference-net/Schematron-8B`.
+- Load the adapter together with the base model `inference-net/Schematron-3B`; the adapter must target this base model.
+- Run `vllm serve` with BitsAndBytes 4-bit quantization and prefix caching enabled.
+- Keep the identical system prompt and JSON schema before each page's HTML so vLLM can reuse the common prompt prefix.
 - Extract the product fields represented by `products_fixed_data`. Missing values must be `NULL` (including absent `attributes`); do not fabricate product data.
-- Persist one output row per selected URL. If inference produces no usable result or extraction fails, still insert the row with the product fields set to `NULL` and `last_inferred_at` set to the current timestamp.
+- Persist one output row per selected URL. If inference produces no usable result or page-level extraction fails (rejected request, missing or undecodable S3 object), still insert the row with the product fields set to `NULL` and `last_inferred_at` set to the current timestamp.
+- On server or infrastructure failures, abort the run without writing rows for the affected pages so they are retried later. Results are saved in chunks.
+- The prompt, truncation and output validation must match training: import them from `train_product_extraction_unsloth_qlora.py`, an unmodified copy from `furniture-ir-model` kept beside `categories.schema.json`. Never rewrite the prompt; re-copy both files after retraining.
+- Render token IDs with the adapter artifact's tokenizer and send those IDs to vLLM. Use an 8192-token context: 7680 prompt plus 512 new tokens, temperature 0.
+- Reject output that is not schema valid (NULL product fields); do not repair it.
+- Truncate HTML from the end when it does not fit, and constrain output with the JSON schema.
 - Avoid processing URLs already present in `products_fixed_data`; its primary key is `url`.
 
 ## Container

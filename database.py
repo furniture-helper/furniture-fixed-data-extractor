@@ -43,7 +43,8 @@ PENDING_PAGES_SQL = """
 SELECT pc.url, mp.s3_key
 FROM {schema}.page_classifications AS pc
 INNER JOIN {schema}.minimized_pages AS mp ON mp.url = pc.url
-WHERE NOT EXISTS (
+WHERE pc.type = 'product'
+AND NOT EXISTS (
     SELECT 1
     FROM {schema}.products_fixed_data AS pfd
     WHERE pfd.url = pc.url

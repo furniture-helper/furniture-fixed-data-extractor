@@ -4,246 +4,187 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from email.message import Message
 from types import ModuleType
 from typing import cast
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 from inference import (
-    CATEGORY_TAXONOMY,
-    CausalModel,
+    ADAPTER_CACHE_NAME,
+    BASE_MODEL_CACHE_NAME,
+    BASE_MODEL_NAME,
+    ChatTokenizer,
+    Completion,
+    InferenceClient,
+    InferenceServerError,
+    MAX_PROMPT_TOKENS,
     ModelS3Client,
-    OUTPUT_SCHEMA_JSON,
     ProductExtractor,
-    Tokenizer,
-    SYSTEM_PROMPT,
+    RequestRejectedError,
+    VllmServeClient,
     _ensure_adapter,
     _ensure_base_model,
+    _load_tokenizer,
     parse_product_response,
 )
 from s3_storage import PageContent
-
-
-class FakeTensor:
-    def __init__(self, shape: tuple[int, ...], responses: list[str] | None = None) -> None:
-        self.shape = shape
-        self.responses = responses or []
-
-    def __getitem__(self, _key: object) -> "FakeTensor":
-        return self
-
-
-class FakeBatch(dict[str, FakeTensor]):
-    def to(self, _device: object) -> "FakeBatch":
-        return self
+from train_product_extraction_unsloth_qlora import OUTPUT_SCHEMA, build_messages
 
 
 class FakeTokenizer:
-    eos_token = "</s>"
-    eos_token_id = 2
-    pad_token = None
-    pad_token_id = None
-    padding_side = "right"
-    chat_template = None
+    """One token per character, so prompt lengths are easy to reason about."""
 
-    def __init__(self) -> None:
-        self.template_calls: list[
-            tuple[list[dict[str, str]], bool, bool]
-        ] = []
+    chat_template = "fake"
+    eos_token_id = 0
 
     def __call__(
-        self, text: list[str], *, return_tensors: str, padding: bool
-    ) -> FakeBatch:
-        return FakeBatch(input_ids=FakeTensor((len(text), 1)))
+        self, text: str, *, add_special_tokens: bool
+    ) -> dict[str, list[int]]:
+        return {"input_ids": [ord(character) for character in text]}
 
     def apply_chat_template(
         self,
-        _conversation: list[dict[str, str]],
+        conversation: list[dict[str, str]],
         *,
         tokenize: bool,
         add_generation_prompt: bool,
-    ) -> str:
-        self.template_calls.append(
-            (_conversation, tokenize, add_generation_prompt)
-        )
-        return ""
+    ) -> list[int]:
+        return [ord(c) for message in conversation[1:] for c in message["content"]]
 
-    def batch_decode(
-        self, sequences: FakeTensor, *, skip_special_tokens: bool
-    ) -> list[str]:
-        return sequences.responses
+    def decode(self, token_ids: list[int], *, skip_special_tokens: bool) -> str:
+        return "".join(chr(token_id) for token_id in token_ids)
+
+
+def model_output(name: str, **overrides: object) -> str:
+    output: dict[str, object] = {
+        "product_name": name,
+        "product_category": "Furniture & Bedding",
+        "product_subcategory": "Sofas & Chairs",
+        "image_url": "",
+        "brand": "Example",
+        "attributes": {},
+    }
+    output.update(overrides)
+    return json.dumps(output)
+
+
+def make_extractor(model: object, *, batch_size: int = 1) -> ProductExtractor:
+    return ProductExtractor(
+        cast(InferenceClient, model),
+        tokenizer=cast(ChatTokenizer, FakeTokenizer()),
+        batch_size=batch_size,
+    )
 
 
 class FakeModel:
-    device = "cpu"
-
-    def __init__(self, responses: list[str], *, fail_multi_page_batches: bool = False) -> None:
+    def __init__(
+        self,
+        responses: dict[str, str],
+        *,
+        failed_urls: set[str] | None = None,
+    ) -> None:
         self.responses = responses
-        self.fail_multi_page_batches = fail_multi_page_batches
-        self.next_response = 0
-        self.batch_sizes: list[int] = []
-        self.generation_kwargs: list[dict[str, object]] = []
+        self.failed_urls = failed_urls or set()
+        self.prompts: list[list[int]] = []
 
-    def eval(self) -> None:
+    def generate(self, prompt_ids: list[int], *, eos_token_id: int) -> Completion:
+        self.prompts.append(prompt_ids)
+        prompt = "".join(chr(token_id) for token_id in prompt_ids)
+        page_url = prompt.splitlines()[0].removeprefix("Page URL: ")
+        if page_url in self.failed_urls:
+            raise RequestRejectedError("rejected")
+        return {"text": self.responses[page_url], "finish_reason": "stop"}
+
+    def close(self) -> None:
         pass
-
-    def generate(self, **kwargs: object) -> FakeTensor:
-        self.generation_kwargs.append(kwargs)
-        input_ids = cast(FakeTensor, kwargs["input_ids"])
-        count = input_ids.shape[0]
-        self.batch_sizes.append(count)
-        if count > 1 and self.fail_multi_page_batches:
-            raise RuntimeError("batch failure")
-        responses = self.responses[self.next_response : self.next_response + count]
-        self.next_response += count
-        return FakeTensor((count, 1), responses)
 
 
 class ModelLoadingTests(unittest.TestCase):
-    def test_from_s3_provides_offload_folder_to_model_and_adapter_loaders(self) -> None:
+    def test_from_s3_starts_vllm_serve_for_schematron_3b_and_lora(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             cache_dir = Path(temp_dir) / ".model"
-            adapter_path = cache_dir / "adapter"
-            base_model_path = cache_dir / "base"
-
-            base_loader = MagicMock(return_value=FakeModel([]))
-            adapter_loader = MagicMock(return_value=FakeModel([]))
-            tokenizer_loader = MagicMock(return_value=FakeTokenizer())
-
-            peft_module = ModuleType("peft")
-            peft_class = MagicMock()
-            peft_class.from_pretrained = adapter_loader
-            setattr(peft_module, "PeftModel", peft_class)
-
-            transformers_module = ModuleType("transformers")
-            model_class = MagicMock()
-            model_class.from_pretrained = base_loader
-            tokenizer_class = MagicMock()
-            tokenizer_class.from_pretrained = tokenizer_loader
-            setattr(transformers_module, "AutoModelForCausalLM", model_class)
-            setattr(transformers_module, "AutoTokenizer", tokenizer_class)
+            adapter_path = cache_dir / ADAPTER_CACHE_NAME
+            base_model_path = cache_dir / BASE_MODEL_CACHE_NAME
 
             with (
                 patch("inference.MODEL_CACHE_DIR", cache_dir),
                 patch("inference._adapter_is_present", return_value=True),
                 patch("inference._base_model_is_present", return_value=True),
                 patch("inference._ensure_adapter", return_value=adapter_path),
-                patch.dict(
-                    "sys.modules",
-                    {"peft": peft_module, "transformers": transformers_module},
-                ),
+                patch("inference._load_tokenizer", return_value=FakeTokenizer()),
+                patch("inference.VllmServeClient") as server_factory,
             ):
-                ProductExtractor.from_s3(
-                    None,
+                extractor = ProductExtractor.from_s3(
+                    "s3://model-bucket/adapter-3b.tar.gz",
                     s3_client=cast(ModelS3Client, MagicMock()),
-                    batch_size=1,
+                    batch_size=2,
                 )
 
-            offload_dir = cache_dir / "offload"
-            self.assertTrue(offload_dir.is_dir())
-            base_loader.assert_called_once_with(
-                str(base_model_path),
-                dtype="auto",
-                device_map="auto",
-                offload_folder=str(offload_dir),
+            server_factory.assert_called_once_with(
+                base_model_path, adapter_path, batch_size=2
             )
-            adapter_loader.assert_called_once_with(
-                base_loader.return_value,
-                str(adapter_path),
-                offload_folder=str(offload_dir),
-            )
+            server_factory.return_value.start.assert_called_once_with()
+            self.assertIs(extractor.model, server_factory.return_value)
 
-
-class PromptConstructionTests(unittest.TestCase):
-    def test_schema_and_taxonomy_are_built_from_categories_file(self) -> None:
-        schema_path = Path(__file__).parent.parent / "categories.schema.json"
-        source = cast(
-            dict[str, object],
-            json.loads(schema_path.read_text(encoding="utf-8")),
-        )
-        categories = cast(list[dict[str, object]], source["categories"])
-        category_labels = [cast(str, category["category"]) for category in categories]
-        subcategory_labels = list(
-            dict.fromkeys(
-                subcategory
-                for category in categories
-                for subcategory in cast(list[str], category["subcategories"])
-            )
+    def test_vllm_serve_enables_bitsandbytes_and_prefix_caching(self) -> None:
+        client = VllmServeClient(
+            Path(".model/base-schematron-3b"),
+            Path(".model/adapter-schematron-3b"),
+            batch_size=3,
         )
 
-        output_schema = cast(dict[str, object], json.loads(OUTPUT_SCHEMA_JSON))
-        properties = cast(dict[str, object], output_schema["properties"])
-        self.assertEqual(
-            list(properties),
-            [
-                "product_name",
-                "product_category",
-                "product_subcategory",
-                "image_url",
-                "brand",
-                "attributes",
-            ],
-        )
-        for field in (
-            "product_name",
-            "product_category",
-            "product_subcategory",
-            "image_url",
-            "brand",
-        ):
-            self.assertEqual(
-                cast(dict[str, object], properties[field])["type"],
-                "string",
-            )
-        self.assertEqual(
-            cast(dict[str, object], properties["product_category"])["enum"],
-            category_labels,
-        )
-        self.assertEqual(
-            cast(dict[str, object], properties["product_subcategory"])["enum"],
-            subcategory_labels,
-        )
-        self.assertEqual(
-            output_schema["required"],
-            [
-                "product_name",
-                "product_category",
-                "product_subcategory",
-                "image_url",
-                "brand",
-                "attributes",
-            ],
-        )
-        self.assertEqual(
-            properties["attributes"],
-            {"type": "object", "additionalProperties": True},
-        )
-        self.assertFalse(output_schema["additionalProperties"])
+        command = client.command()
 
-        expected_taxonomy = "\n".join(
-            f"- {category['category']}: "
-            f"{', '.join(cast(list[str], category['subcategories']))}"
-            for category in categories
-        )
-        self.assertEqual(CATEGORY_TAXONOMY, expected_taxonomy)
-        self.assertIn(OUTPUT_SCHEMA_JSON, SYSTEM_PROMPT)
-        self.assertIn(CATEGORY_TAXONOMY, SYSTEM_PROMPT)
+        base_model_path = Path(".model") / BASE_MODEL_CACHE_NAME
+        adapter_path = Path(".model") / ADAPTER_CACHE_NAME
+        self.assertEqual(command[:3], ["vllm", "serve", str(base_model_path)])
+        self.assertIn("--quantization", command)
+        self.assertEqual(command[command.index("--quantization") + 1], "bitsandbytes")
+        self.assertIn("--enable-prefix-caching", command)
+        self.assertIn(f"product-extractor={adapter_path}", command)
+        self.assertEqual(command[command.index("--max-num-seqs") + 1], "3")
+
+
+class VllmServeClientTests(unittest.TestCase):
+    def test_posts_token_ids_to_the_lora_model(self) -> None:
+        client = VllmServeClient(Path("base"), Path("adapter"), batch_size=1)
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(
+            {"choices": [{"text": ' {"a":1}\n', "finish_reason": "length"}]}
+        ).encode("utf-8")
+
+        with patch("inference.urlopen", return_value=response) as mock_urlopen:
+            result = client.generate([128000, 5], eos_token_id=128009)
+
+        request = mock_urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(result, {"text": '{"a":1}', "finish_reason": "length"})
+        self.assertEqual(request.full_url, "http://127.0.0.1:8000/v1/completions")
+        self.assertEqual(payload["model"], "product-extractor")
+        self.assertEqual(payload["prompt"], [128000, 5])
+        self.assertEqual(payload["stop_token_ids"], [128009])
+        self.assertEqual(payload["max_tokens"], 512)
+        self.assertEqual(payload["temperature"], 0.0)
+        self.assertEqual(payload["guided_json"], OUTPUT_SCHEMA)
+
+    def test_separates_rejected_requests_from_server_failures(self) -> None:
+        client = VllmServeClient(Path("base"), Path("adapter"), batch_size=1)
+        failures: list[tuple[Exception, type[Exception]]] = [
+            (HTTPError("url", 400, "bad", Message(), None), RequestRejectedError),
+            (HTTPError("url", 500, "died", Message(), None), InferenceServerError),
+            (ConnectionResetError(), InferenceServerError),
+        ]
+        for raised, expected in failures:
+            with patch("inference.urlopen", side_effect=raised):
+                with self.assertRaises(expected):
+                    client.generate([], eos_token_id=0)
 
 
 class ProductResponseTests(unittest.TestCase):
     def test_maps_training_schema_and_converts_empty_values_to_null(self) -> None:
-        response = json.dumps(
-            {
-                "product_name": "Chair",
-                "product_category": "Furniture & Bedding",
-                "product_subcategory": "Sofas & Chairs",
-                "image_url": "",
-                "brand": "Example",
-                "attributes": {},
-            }
-        )
-
         self.assertEqual(
-            parse_product_response(response, "https://shop.example/item"),
+            parse_product_response(model_output("Chair"), "https://shop.example/item"),
             {
                 "name": "Chair",
                 "image_url": None,
@@ -254,100 +195,42 @@ class ProductResponseTests(unittest.TestCase):
             },
         )
 
-    def test_invalid_or_non_object_response_produces_null_fields(self) -> None:
-        page_url = "https://shop.example/item"
-        with patch("inference.logger.warning") as log_warning:
-            result = parse_product_response("not json", page_url)
+    def test_rejects_output_that_is_not_schema_valid(self) -> None:
+        rejected = [
+            "not json",
+            json.dumps({"product_name": "Chair"}),
+            model_output("Chair", product_subcategory="Laptops"),
+            model_output("Chair", price="10"),
+            model_output("Chair").replace("{}", '{"size": 1e999}'),
+        ]
+        for response in rejected:
+            with self.subTest(response=response), patch("inference.logger.warning"):
+                result = parse_product_response(response, "https://shop.example/item")
 
-        self.assertEqual(
-            result,
-            {
-                "name": None,
-                "image_url": None,
-                "category": None,
-                "subcategory": None,
-                "brand": None,
-                "attributes": None,
-            },
-        )
-        log_warning.assert_called_once_with(
-            "Model response was not valid JSON for page %s", page_url
-        )
+                self.assertEqual(set(result.values()), {None})
 
-    def test_extracts_pages_in_configured_batches_and_preserves_order(self) -> None:
+    def test_extracts_pages_with_the_training_prompt_in_order(self) -> None:
         model = FakeModel(
-            [
-                json.dumps({"product_name": "First"}),
-                json.dumps({"product_name": "Second"}),
-            ]
-        )
-        tokenizer = FakeTokenizer()
-        extractor = ProductExtractor(
-            cast(CausalModel, model),
-            cast(Tokenizer, tokenizer),
-            batch_size=2,
+            {
+                "https://shop.example/first": model_output("First"),
+                "https://shop.example/second": model_output("Second"),
+            }
         )
         pages: list[PageContent] = [
             {"url": "https://shop.example/first", "html": "<p>First</p>"},
             {"url": "https://shop.example/second", "html": "<p>Second</p>"},
         ]
 
-        results = extractor.extract(pages)
+        results = make_extractor(model, batch_size=2).extract(pages)
 
-        self.assertEqual(model.batch_sizes, [2])
-        self.assertEqual(
-            [result["name"] for result in results],
-            ["First", "Second"],
-        )
-        self.assertEqual(
-            tokenizer.template_calls,
-            [
-                (
-                    [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {
-                            "role": "user",
-                            "content": (
-                                "Page URL: https://shop.example/first\n\n"
-                                "Cleaned HTML:\n<p>First</p>"
-                            ),
-                        },
-                    ],
-                    False,
-                    True,
-                ),
-                (
-                    [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {
-                            "role": "user",
-                            "content": (
-                                "Page URL: https://shop.example/second\n\n"
-                                "Cleaned HTML:\n<p>Second</p>"
-                            ),
-                        },
-                    ],
-                    False,
-                    True,
-                ),
-            ],
-        )
-        self.assertEqual(model.generation_kwargs[0]["max_new_tokens"], 512)
-        self.assertIs(model.generation_kwargs[0]["do_sample"], False)
-        self.assertIs(model.generation_kwargs[0]["use_cache"], True)
+        self.assertEqual([result["name"] for result in results], ["First", "Second"])
+        expected = build_messages("https://shop.example/first", "<p>First</p>")
+        self.assertIn([ord(c) for c in expected[1]["content"]], model.prompts)
 
-    def test_retries_failed_batch_per_page(self) -> None:
+    def test_rejected_page_is_null_without_rerunning_the_others(self) -> None:
         model = FakeModel(
-            [
-                json.dumps({"product_name": "First"}),
-                json.dumps({"product_name": "Second"}),
-            ],
-            fail_multi_page_batches=True,
-        )
-        extractor = ProductExtractor(
-            cast(CausalModel, model),
-            cast(Tokenizer, FakeTokenizer()),
-            batch_size=2,
+            {"https://shop.example/second": model_output("Second")},
+            failed_urls={"https://shop.example/first"},
         )
         pages: list[PageContent] = [
             {"url": "https://shop.example/first", "html": "<p>First</p>"},
@@ -355,17 +238,43 @@ class ProductResponseTests(unittest.TestCase):
         ]
 
         with patch("inference.logger.exception"):
-            results = extractor.extract(pages)
+            results = make_extractor(model, batch_size=2).extract(pages)
 
-        self.assertEqual(model.batch_sizes, [2, 1, 1])
-        self.assertEqual([result["name"] for result in results], ["First", "Second"])
+        self.assertEqual([result["name"] for result in results], [None, "Second"])
+        self.assertEqual(len(model.prompts), 2)
+
+    def test_server_error_aborts_extraction(self) -> None:
+        model = MagicMock()
+        model.generate.side_effect = InferenceServerError("server died")
+
+        with self.assertRaises(InferenceServerError):
+            make_extractor(model).extract(
+                [{"url": "https://shop.example/a", "html": "<p>A</p>"}]
+            )
+
+    def test_truncates_oversized_html_to_fit_the_context(self) -> None:
+        url = "https://shop.example/long"
+        model = FakeModel({url: model_output("Long")})
+
+        with patch("inference.logger.warning") as log_warning:
+            results = make_extractor(model).extract(
+                [{"url": url, "html": "x" * (MAX_PROMPT_TOKENS * 3)}]
+            )
+
+        self.assertEqual(results[0]["name"], "Long")
+        self.assertEqual(len(model.prompts[0]), MAX_PROMPT_TOKENS)
+        self.assertEqual(MAX_PROMPT_TOKENS, 7680)
+        log_warning.assert_called_once_with("Truncated HTML for page %s", url)
 
     def test_uses_cached_adapter_without_downloading_archive(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             cache_dir = Path(temp_dir)
-            adapter_dir = cache_dir / "adapter"
+            adapter_dir = cache_dir / ADAPTER_CACHE_NAME
             adapter_dir.mkdir()
-            (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+            (adapter_dir / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": BASE_MODEL_NAME}),
+                encoding="utf-8",
+            )
             (adapter_dir / "adapter_model.safetensors").write_bytes(b"weights")
             s3_client = MagicMock()
 
@@ -375,15 +284,36 @@ class ProductResponseTests(unittest.TestCase):
                 cache_dir=cache_dir,
             )
 
-        self.assertEqual(adapter_path, cache_dir / "adapter")
+        self.assertEqual(adapter_path, cache_dir / ADAPTER_CACHE_NAME)
         s3_client.download_file.assert_not_called()
+
+    def test_rejects_adapter_for_a_different_base_model(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_dir = Path(temp_dir)
+            adapter_dir = cache_dir / ADAPTER_CACHE_NAME
+            adapter_dir.mkdir()
+            (adapter_dir / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": "inference-net/Schematron-8B"}),
+                encoding="utf-8",
+            )
+            (adapter_dir / "adapter_model.safetensors").write_bytes(b"weights")
+
+            with self.assertRaisesRegex(ValueError, "must target inference-net/Schematron-3B"):
+                _ensure_adapter(
+                    None,
+                    s3_client=cast(ModelS3Client, MagicMock()),
+                    cache_dir=cache_dir,
+                )
 
     def test_downloads_and_extracts_adapter_when_cache_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source_dir = root / "source"
             source_dir.mkdir()
-            (source_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+            (source_dir / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": BASE_MODEL_NAME}),
+                encoding="utf-8",
+            )
             (source_dir / "adapter_model.safetensors").write_bytes(b"weights")
             archive_path = root / "source.tar.gz"
             with tarfile.open(archive_path, mode="w:gz") as archive:
@@ -417,10 +347,28 @@ class ProductResponseTests(unittest.TestCase):
             Filename=str(cache_dir / "adapter.tar.gz"),
         )
 
+    def test_strips_tokenizer_flag_that_transformers_4_cannot_load(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "tokenizer_config.json"
+            config_path.write_text(
+                json.dumps({"from_slow": True, "eos_token": "<|eot_id|>"}),
+                encoding="utf-8",
+            )
+            transformers = ModuleType("transformers")
+            setattr(transformers, "AutoTokenizer", MagicMock())
+
+            with patch.dict("sys.modules", {"transformers": transformers}):
+                _load_tokenizer(Path(temp_dir))
+
+            self.assertEqual(
+                json.loads(config_path.read_text(encoding="utf-8")),
+                {"eos_token": "<|eot_id|>"},
+            )
+
     def test_uses_cached_base_model_without_downloading(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             cache_dir = Path(temp_dir)
-            base_dir = cache_dir / "base"
+            base_dir = cache_dir / BASE_MODEL_CACHE_NAME
             base_dir.mkdir()
             (base_dir / "config.json").write_text("{}", encoding="utf-8")
             (base_dir / "model.safetensors").write_bytes(b"weights")
@@ -449,9 +397,14 @@ class ProductResponseTests(unittest.TestCase):
 
         self.assertEqual(
             calls,
-            [("inference-net/Schematron-8B", str(cache_dir / "base"))],
+            [
+                (
+                    "inference-net/Schematron-3B",
+                    str(cache_dir / BASE_MODEL_CACHE_NAME),
+                )
+            ],
         )
-        self.assertEqual(base_path, cache_dir / "base")
+        self.assertEqual(base_path, cache_dir / BASE_MODEL_CACHE_NAME)
 
 
 if __name__ == "__main__":

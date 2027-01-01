@@ -2,6 +2,7 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
+from inference import InferenceServerError
 from main import main
 
 
@@ -68,6 +69,42 @@ class MainTests(unittest.TestCase):
             attributes={"color": "blue"},
         )
         database.close.assert_called_once_with()
+        extractor.close.assert_called_once_with()
+
+    @patch.dict(os.environ, {"MINIMIZED_HTML_BUCKET_NAME": "minimized-pages"})
+    @patch("main._PAGE_CHUNK_SIZE", 1)
+    @patch("main.ProductDatabase")
+    @patch("main.boto3.client")
+    @patch("main.ProductExtractor.from_s3")
+    def test_keeps_saved_chunks_and_fails_when_the_server_dies(
+        self,
+        mock_extractor_factory: MagicMock,
+        mock_s3_client: MagicMock,
+        mock_database_class: MagicMock,
+    ) -> None:
+        database = mock_database_class.return_value
+        database.select_pages_to_process.return_value = [
+            {"url": "https://shop.example/one", "s3_key": "one.html"},
+            {"url": "https://shop.example/two", "s3_key": "two.html"},
+        ]
+        mock_s3_client.return_value.get_object.return_value = {
+            "Body": MagicMock(read=MagicMock(return_value=b"<html></html>"))
+        }
+        empty_result = dict.fromkeys(
+            ("name", "image_url", "category", "subcategory", "brand", "attributes")
+        )
+        mock_extractor_factory.return_value.extract.side_effect = [
+            [empty_result],
+            InferenceServerError("server died"),
+        ]
+
+        with self.assertRaises(InferenceServerError):
+            main()
+
+        database.upsert_product.assert_called_once()
+        self.assertEqual(
+            database.upsert_product.call_args.args[0], "https://shop.example/one"
+        )
 
     @patch.dict(os.environ, {"MINIMIZED_HTML_BUCKET_NAME": "minimized-pages"})
     @patch("main.ProductDatabase")

@@ -3,6 +3,8 @@ import unittest
 from typing import cast
 from unittest.mock import MagicMock, patch
 
+from botocore.exceptions import ClientError
+
 from database import PageToProcess
 from s3_storage import S3Client, retrieve_page_contents
 
@@ -59,13 +61,15 @@ class S3StorageTests(unittest.TestCase):
         )
         s3_client.get_object.assert_not_called()
 
-    def test_s3_failure_keeps_page_for_null_result_persistence(self) -> None:
+    def test_missing_object_keeps_page_for_null_result_persistence(self) -> None:
         page: PageToProcess = {
             "url": "https://shop.example/unavailable",
             "s3_key": "missing.html",
         }
         s3_client = MagicMock()
-        s3_client.get_object.side_effect = RuntimeError("object unavailable")
+        s3_client.get_object.side_effect = ClientError(
+            {"Error": {"Code": "NoSuchKey"}}, "GetObject"
+        )
 
         with patch("s3_storage.logger.exception"):
             contents = retrieve_page_contents(
@@ -78,6 +82,19 @@ class S3StorageTests(unittest.TestCase):
             contents,
             [{"url": "https://shop.example/unavailable", "html": None}],
         )
+
+    def test_infrastructure_failure_propagates(self) -> None:
+        s3_client = MagicMock()
+        s3_client.get_object.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied"}}, "GetObject"
+        )
+
+        with self.assertRaises(ClientError):
+            retrieve_page_contents(
+                [{"url": "https://shop.example/item", "s3_key": "item.html"}],
+                bucket_name="minimized-pages",
+                s3_client=cast(S3Client, s3_client),
+            )
 
 
 if __name__ == "__main__":

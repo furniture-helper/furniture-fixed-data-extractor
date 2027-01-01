@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM python:3.12-slim
+FROM vllm/vllm-openai:v0.8.5
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -14,13 +14,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN python -m pip install --no-cache-dir \
-        --index-url https://download.pytorch.org/whl/cu124 \
-        "torch==2.6.0" \
-    && python -m pip install --no-cache-dir -r requirements.txt \
-    && python -c "import torch; assert torch.version.cuda is not None, 'CUDA-enabled PyTorch is required'; print(f'PyTorch {torch.__version__} with CUDA {torch.version.cuda}')"
+RUN python -m pip install --no-cache-dir -r requirements.txt \
+    && python -c "import bitsandbytes, torch, vllm; print(f'vLLM {vllm.__version__}, PyTorch {torch.__version__}, CUDA {torch.version.cuda}')"
 
-COPY categories.schema.json database.py inference.py logger.py main.py s3_storage.py ./
+COPY categories.schema.json database.py inference.py logger.py main.py s3_storage.py train_product_extraction_unsloth_qlora.py ./
 
 ARG MODEL_S3_PATH
 ARG AWS_REGION
@@ -97,4 +94,4 @@ if not _base_model_is_present(base_model_path):
 shutil.rmtree(Path(os.environ["HF_HOME"]), ignore_errors=True)
 PY
 
-CMD ["python", "main.py"]
+ENTRYPOINT ["python", "main.py"]

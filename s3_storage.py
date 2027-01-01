@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Protocol, TypedDict
 
+from botocore.exceptions import ClientError
+
 from database import PageToProcess
 from logger import logger
 
@@ -30,15 +32,20 @@ _MAX_DOWNLOAD_WORKERS = 32
 def _download_page(
     page: PageToProcess, *, s3_client: S3Client, bucket_name: str
 ) -> PageContent:
+    """Return NULL HTML for a bad object; let other S3 errors abort the run."""
     try:
         response = s3_client.get_object(Bucket=bucket_name, Key=page["s3_key"])
         return {
             "url": page["url"],
             "html": response["Body"].read().decode("utf-8"),
         }
-    except Exception:
-        logger.exception("Could not retrieve minimized page for %s", page["url"])
-        return {"url": page["url"], "html": None}
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "NoSuchKey":
+            raise
+        logger.exception("Minimized page is missing for %s", page["url"])
+    except UnicodeDecodeError:
+        logger.exception("Minimized page is not UTF-8 for %s", page["url"])
+    return {"url": page["url"], "html": None}
 
 
 def retrieve_page_contents(

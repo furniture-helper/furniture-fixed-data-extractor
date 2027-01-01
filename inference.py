@@ -1,120 +1,42 @@
 import json
-import math
 import os
 import shutil
+import subprocess
 import tarfile
 import tempfile
-from collections.abc import Iterator, Sequence
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping, Sequence
+from http.client import HTTPException
 from pathlib import Path
 from typing import Protocol, TypedDict, cast
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
 
 from database import JSONValue
 from logger import logger
 from s3_storage import PageContent
-
-
-BASE_MODEL_NAME = "inference-net/Schematron-8B"
-MODEL_CACHE_DIR = Path(".model")
-
-
-class CategoryDefinition(TypedDict):
-    category: str
-    subcategories: list[str]
-
-
-def _load_categories(path: Path) -> list[CategoryDefinition]:
-    raw: object = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Category schema must be a JSON object")
-
-    categories_value = cast(dict[object, object], raw).get("categories")
-    if not isinstance(categories_value, list):
-        raise ValueError("Category schema must contain a categories list")
-
-    categories: list[CategoryDefinition] = []
-    for raw_category in cast(list[object], categories_value):
-        if not isinstance(raw_category, dict):
-            raise ValueError("Each category schema entry must be an object")
-        category_object = cast(dict[object, object], raw_category)
-        category = category_object.get("category")
-        subcategories_value = category_object.get("subcategories")
-        if not isinstance(category, str):
-            raise ValueError("Each category schema entry must have a string category")
-        if not isinstance(subcategories_value, list):
-            raise ValueError(
-                "Each category schema entry must have a subcategories list"
-            )
-
-        subcategories: list[str] = []
-        for subcategory in cast(list[object], subcategories_value):
-            if not isinstance(subcategory, str):
-                raise ValueError("Category subcategory labels must be strings")
-            subcategories.append(subcategory)
-        categories.append({"category": category, "subcategories": subcategories})
-
-    return categories
-
-
-def _build_prompt_values(
-    categories: Sequence[CategoryDefinition],
-) -> tuple[str, str]:
-    category_labels = [category["category"] for category in categories]
-    subcategory_labels = list(
-        dict.fromkeys(
-            subcategory
-            for category in categories
-            for subcategory in category["subcategories"]
-        )
-    )
-    schema: dict[str, object] = {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-            "product_name": {"type": "string"},
-            "product_category": {"type": "string", "enum": category_labels},
-            "product_subcategory": {
-                "type": "string",
-                "enum": subcategory_labels,
-            },
-            "image_url": {"type": "string"},
-            "brand": {"type": "string"},
-            "attributes": {"type": "object", "additionalProperties": True},
-        },
-        "required": [
-            "product_name",
-            "product_category",
-            "product_subcategory",
-            "image_url",
-            "brand",
-            "attributes",
-        ],
-        "additionalProperties": False,
-    }
-    output_schema_json = json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
-    category_taxonomy = "\n".join(
-        f"- {category['category']}: {', '.join(category['subcategories'])}"
-        for category in categories
-    )
-    return output_schema_json, category_taxonomy
-
-
-OUTPUT_SCHEMA_JSON, CATEGORY_TAXONOMY = _build_prompt_values(
-    _load_categories(Path(__file__).with_name("categories.schema.json"))
+from train_product_extraction_unsloth_qlora import (
+    OUTPUT_SCHEMA,
+    parse_generated_json,
+    render_prompt_ids,
 )
-SYSTEM_PROMPT = f"""Extract product details and taxonomy labels from the supplied e-commerce page.
-Return only one valid JSON object that conforms to this JSON Schema:
-{OUTPUT_SCHEMA_JSON}
-Classify the product into exactly one product_category and a matching
-product_subcategory using the exact labels in this taxonomy:
-{CATEGORY_TAXONOMY}
-The subcategory must be listed under the selected category. Base this
-classification on the product information; do not copy category labels from
-page text. Copy product_name, image_url, brand, and attribute values from the
-page without normalizing, translating, or reformatting them. Keep attribute
-keys unchanged. Use an empty string for a string field that is not present and
-an empty object when no attributes are present. Do not include markdown or
-explanations."""
+
+
+BASE_MODEL_NAME = "inference-net/Schematron-3B"
+MODEL_CACHE_DIR = Path(".model")
+BASE_MODEL_CACHE_NAME = "base-schematron-3b"
+ADAPTER_CACHE_NAME = "adapter-schematron-3b"
+MAX_NEW_TOKENS = 512
+MAX_MODEL_LEN = 8192
+MAX_PROMPT_TOKENS = MAX_MODEL_LEN - MAX_NEW_TOKENS
+# HTTP statuses that reject one request without implying the server is unhealthy.
+_REJECTED_REQUEST_STATUSES = frozenset({400, 413, 422})
+VLLM_HOST = "127.0.0.1"
+VLLM_PORT = 8000
+VLLM_STARTUP_TIMEOUT_SECONDS = 600
 
 
 class ProductResult(TypedDict):
@@ -130,59 +52,177 @@ class ModelS3Client(Protocol):
     def download_file(self, Bucket: str, Key: str, Filename: str) -> None: ...
 
 
-class Tensor(Protocol):
-    @property
-    def shape(self) -> tuple[int, ...]: ...
+class ChatTokenizer(Protocol):
+    """The tokenizer members used here and by the training prompt renderer."""
 
-    def __getitem__(self, key: object) -> "Tensor": ...
-
-
-class ModelInputs(Protocol):
-    def __getitem__(self, key: str) -> Tensor: ...
-
-    def __iter__(self) -> Iterator[str]: ...
-
-    def __len__(self) -> int: ...
-
-    def to(self, device: object) -> "ModelInputs": ...
-
-
-class CausalModel(Protocol):
-    @property
-    def device(self) -> object: ...
-
-    def eval(self) -> None: ...
-
-    def generate(self, **kwargs: object) -> Tensor: ...
-
-
-class ChatMessage(TypedDict):
-    role: str
-    content: str
-
-
-class Tokenizer(Protocol):
-    eos_token: str | None
-    eos_token_id: int | None
-    pad_token: str | None
-    pad_token_id: int | None
-    padding_side: str
+    chat_template: object
+    eos_token_id: int
 
     def __call__(
-        self, text: list[str], *, return_tensors: str, padding: bool
-    ) -> ModelInputs: ...
+        self, text: str, *, add_special_tokens: bool
+    ) -> Mapping[str, list[int]]: ...
 
     def apply_chat_template(
         self,
-        conversation: list[ChatMessage],
+        conversation: list[dict[str, str]],
         *,
         tokenize: bool,
         add_generation_prompt: bool,
-    ) -> str: ...
+    ) -> list[int]: ...
 
-    def batch_decode(
-        self, sequences: Tensor, *, skip_special_tokens: bool
-    ) -> list[str]: ...
+    def decode(self, token_ids: list[int], *, skip_special_tokens: bool) -> str: ...
+
+
+class Completion(TypedDict):
+    text: str
+    finish_reason: str | None
+
+
+class InferenceServerError(RuntimeError):
+    """The server or its transport failed; results must not be persisted."""
+
+
+class RequestRejectedError(RuntimeError):
+    """The server rejected one page's request."""
+
+
+class InferenceClient(Protocol):
+    def generate(self, prompt_ids: list[int], *, eos_token_id: int) -> Completion: ...
+
+    def close(self) -> None: ...
+
+
+class VllmServeClient:
+    def __init__(
+        self,
+        base_model_path: Path,
+        adapter_path: Path,
+        *,
+        batch_size: int,
+    ) -> None:
+        if batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer")
+        self.base_model_path = base_model_path
+        self.adapter_path = adapter_path
+        self.batch_size = batch_size
+        self.process: subprocess.Popen[bytes] | None = None
+        self.base_url = f"http://{VLLM_HOST}:{VLLM_PORT}"
+
+    def command(self) -> list[str]:
+        return [
+            "vllm",
+            "serve",
+            str(self.base_model_path),
+            "--host",
+            VLLM_HOST,
+            "--port",
+            str(VLLM_PORT),
+            "--dtype",
+            "bfloat16",
+            "--quantization",
+            "bitsandbytes",
+            "--enable-lora",
+            "--lora-modules",
+            f"product-extractor={self.adapter_path}",
+            "--max-lora-rank",
+            "16",
+            "--max-loras",
+            "1",
+            "--max-model-len",
+            str(MAX_MODEL_LEN),
+            "--max-num-seqs",
+            str(self.batch_size),
+            "--gpu-memory-utilization",
+            "0.9",
+            "--enable-prefix-caching",
+        ]
+
+    def start(self) -> None:
+        if self.process is not None:
+            raise RuntimeError("vLLM server has already been started")
+        self.process = subprocess.Popen(self.command())
+        deadline = time.monotonic() + VLLM_STARTUP_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            return_code = self.process.poll()
+            if return_code is not None:
+                raise RuntimeError(
+                    f"vLLM server exited during startup with status {return_code}"
+                )
+            try:
+                with urlopen(f"{self.base_url}/health", timeout=2) as response:
+                    if response.status == 200:
+                        return
+            except (TimeoutError, URLError):
+                time.sleep(1)
+
+        self.close()
+        raise TimeoutError("vLLM server did not become ready before the timeout")
+
+    def _post(self, path: str, payload: dict[str, object]) -> dict[object, object]:
+        request = Request(
+            f"{self.base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=1800) as response:
+                decoded: object = json.loads(response.read())
+        except HTTPError as error:
+            error_type = (
+                RequestRejectedError
+                if error.code in _REJECTED_REQUEST_STATUSES
+                else InferenceServerError
+            )
+            raise error_type(f"vLLM request failed with HTTP {error.code}") from error
+        except (OSError, HTTPException, ValueError) as error:
+            raise InferenceServerError(
+                "Could not get a response from the vLLM inference server"
+            ) from error
+
+        if not isinstance(decoded, dict):
+            raise InferenceServerError("vLLM returned a non-object response")
+        return cast(dict[object, object], decoded)
+
+    def generate(self, prompt_ids: list[int], *, eos_token_id: int) -> Completion:
+        # Token IDs are sent as-is so vLLM cannot re-tokenize or add a second BOS.
+        response_object = self._post(
+            "/v1/completions",
+            {
+                "model": "product-extractor",
+                "prompt": prompt_ids,
+                "max_tokens": MAX_NEW_TOKENS,
+                "temperature": 0.0,
+                "stop_token_ids": [eos_token_id],
+                "skip_special_tokens": True,
+                "guided_json": OUTPUT_SCHEMA,
+            },
+        )
+        choices = response_object.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise InferenceServerError("vLLM response did not contain a completion")
+        first_choice = cast(list[object], choices)[0]
+        if not isinstance(first_choice, dict):
+            raise InferenceServerError("vLLM returned an invalid completion")
+        choice = cast(dict[object, object], first_choice)
+        content = choice.get("text")
+        if not isinstance(content, str):
+            raise InferenceServerError("vLLM completion text was not a string")
+        finish_reason = choice.get("finish_reason")
+        return {
+            "text": content.strip(),
+            "finish_reason": finish_reason if isinstance(finish_reason, str) else None,
+        }
+
+    def close(self) -> None:
+        if self.process is None or self.process.poll() is not None:
+            return
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
 
 
 def _empty_result() -> ProductResult:
@@ -196,71 +236,56 @@ def _empty_result() -> ProductResult:
     }
 
 
-def _as_json_value(value: object) -> JSONValue | None:
-    if value is None or isinstance(value, (str, bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, list):
-        parsed_items: list[JSONValue] = []
-        for item in cast(list[object], value):
-            parsed_item = _as_json_value(item)
-            if parsed_item is None and item is not None:
-                return None
-            parsed_items.append(parsed_item)
-        return parsed_items
-    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
-        parsed_object: dict[str, JSONValue] = {}
-        for key, item in cast(dict[object, object], value).items():
-            if not isinstance(key, str):
-                return None
-            parsed_item = _as_json_value(item)
-            if parsed_item is None and item is not None:
-                return None
-            parsed_object[key] = parsed_item
-        return parsed_object
-    return None
-
-
 def parse_product_response(response: str, page_url: str) -> ProductResult:
-    """Convert model JSON to database fields; absent and empty values become NULL."""
-    try:
-        decoded: object = json.loads(response)
-    except (json.JSONDecodeError, TypeError):
-        logger.warning("Model response was not valid JSON for page %s", page_url)
-        return _empty_result()
+    """Convert model JSON to database fields; empty values become NULL.
 
-    if not isinstance(decoded, dict):
-        logger.warning("Model response JSON was not an object for page %s", page_url)
-        return _empty_result()
-
-    result = _empty_result()
-    decoded_object = cast(dict[object, object], decoded)
-    string_fields = {
-        "product_name": "name",
-        "image_url": "image_url",
-        "product_category": "category",
-        "product_subcategory": "subcategory",
-        "brand": "brand",
-    }
-    for model_key, result_key in string_fields.items():
-        value = decoded_object.get(model_key)
-        if isinstance(value, str) and value:
-            result[result_key] = value
-
-    attributes = decoded_object.get("attributes")
-    if isinstance(attributes, dict) and attributes:
-        parsed_attributes = _as_json_value(
-            cast(dict[object, object], attributes)
-        )
-        if isinstance(parsed_attributes, dict):
-            result["attributes"] = parsed_attributes
-
-    if all(value is None for value in result.values()):
+    Output that is not schema valid is rejected as a whole, never repaired.
+    """
+    parsed, json_valid, schema_valid = parse_generated_json(response)
+    if not schema_valid:
         logger.warning(
-            "Model response contained no usable product fields for page %s", page_url
+            "Rejected %s model response for page %s",
+            "schema-invalid" if json_valid else "invalid JSON",
+            page_url,
         )
-    return result
+        return _empty_result()
+
+    decoded = cast(dict[str, JSONValue], parsed)
+    attributes = decoded["attributes"]
+    try:
+        # Overflowing numbers parse as infinity, which JSONB cannot store.
+        json.dumps(attributes, allow_nan=False)
+    except ValueError:
+        logger.warning("Rejected non-finite number for page %s", page_url)
+        return _empty_result()
+
+    def text_field(key: str) -> str | None:
+        return cast(str, decoded[key]) or None
+
+    return {
+        "name": text_field("product_name"),
+        "image_url": text_field("image_url"),
+        "category": text_field("product_category"),
+        "subcategory": text_field("product_subcategory"),
+        "brand": text_field("brand"),
+        "attributes": attributes or None,
+    }
+
+
+def _load_tokenizer(adapter_path: Path) -> ChatTokenizer:
+    """Load the tokenizer saved with the adapter, as used during training."""
+    from transformers import AutoTokenizer
+
+    # The training job's newer Transformers saves "from_slow", which makes 4.x
+    # fail to load it. Rewrite the file because vLLM loads this tokenizer too.
+    config_path = adapter_path / "tokenizer_config.json"
+    config = cast(
+        dict[str, JSONValue], json.loads(config_path.read_text(encoding="utf-8"))
+    )
+    if config.pop("from_slow", None) is not None:
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    return cast(ChatTokenizer, AutoTokenizer.from_pretrained(str(adapter_path)))
 
 
 def _safe_extract(archive_path: Path, destination: Path) -> None:
@@ -290,6 +315,21 @@ def _adapter_is_present(path: Path) -> bool:
     return (path / "adapter_config.json").is_file() and has_weights
 
 
+def _validate_adapter_base_model(path: Path) -> None:
+    config: object = json.loads(
+        (path / "adapter_config.json").read_text(encoding="utf-8")
+    )
+    if not isinstance(config, dict):
+        raise ValueError("LoRA adapter config must be a JSON object")
+    configured_base = cast(dict[object, object], config).get(
+        "base_model_name_or_path"
+    )
+    if configured_base != BASE_MODEL_NAME:
+        raise ValueError(
+            f"LoRA adapter must target {BASE_MODEL_NAME}; found {configured_base!r}"
+        )
+
+
 def _base_model_is_present(path: Path) -> bool:
     has_weights = any(path.glob("model*.safetensors")) or any(
         path.glob("pytorch_model*.bin")
@@ -312,8 +352,9 @@ def _model_archive_location(model_s3_path: str) -> tuple[str, str]:
 def _ensure_adapter(
     model_s3_path: str | None, *, s3_client: ModelS3Client, cache_dir: Path
 ) -> Path:
-    adapter_path = cache_dir / "adapter"
+    adapter_path = cache_dir / ADAPTER_CACHE_NAME
     if _adapter_is_present(adapter_path):
+        _validate_adapter_base_model(adapter_path)
         return adapter_path
     if not model_s3_path:
         raise ValueError(
@@ -331,6 +372,7 @@ def _ensure_adapter(
         extracted_adapter = _find_adapter_directory(stage_path)
         if not _adapter_is_present(extracted_adapter):
             raise ValueError("Model archive is missing LoRA adapter weights")
+        _validate_adapter_base_model(extracted_adapter)
         if adapter_path.exists():
             shutil.rmtree(adapter_path)
         shutil.move(str(extracted_adapter), str(adapter_path))
@@ -338,7 +380,7 @@ def _ensure_adapter(
 
 
 def _ensure_base_model(cache_dir: Path) -> Path:
-    base_model_path = cache_dir / "base"
+    base_model_path = cache_dir / BASE_MODEL_CACHE_NAME
     if not _base_model_is_present(base_model_path):
         from huggingface_hub import snapshot_download
 
@@ -366,24 +408,18 @@ def _positive_batch_size(value: str | None) -> int:
 class ProductExtractor:
     def __init__(
         self,
-        model: CausalModel,
-        tokenizer: Tokenizer,
+        model: InferenceClient,
         *,
+        tokenizer: ChatTokenizer,
         batch_size: int,
-        max_new_tokens: int = 512,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
-        if max_new_tokens <= 0:
-            raise ValueError("max_new_tokens must be a positive integer")
         self.model = model
         self.tokenizer = tokenizer
         self.batch_size = batch_size
-        self.max_new_tokens = max_new_tokens
-        self.model.eval()
-        self.tokenizer.padding_side = "left"
-        if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
+        # Fast tokenizers are not safe to share across threads.
+        self._tokenizer_lock = threading.Lock()
 
     @classmethod
     def from_s3(
@@ -395,110 +431,84 @@ class ProductExtractor:
     ) -> "ProductExtractor":
         cache_dir = MODEL_CACHE_DIR
         cache_dir.mkdir(parents=True, exist_ok=True)
-        offload_dir = cache_dir / "offload"
-        offload_dir.mkdir(parents=True, exist_ok=True)
-        adapter_cached = _adapter_is_present(cache_dir / "adapter")
-        base_model_cached = _base_model_is_present(cache_dir / "base")
+        adapter_cached = _adapter_is_present(cache_dir / ADAPTER_CACHE_NAME)
+        base_model_cached = _base_model_is_present(
+            cache_dir / BASE_MODEL_CACHE_NAME
+        )
         adapter_path = _ensure_adapter(
             None if adapter_cached else model_s3_path,
             s3_client=s3_client,
             cache_dir=cache_dir,
         )
         base_model_path = (
-            cache_dir / "base" if base_model_cached else _ensure_base_model(cache_dir)
+            cache_dir / BASE_MODEL_CACHE_NAME
+            if base_model_cached
+            else _ensure_base_model(cache_dir)
         )
+        tokenizer = _load_tokenizer(adapter_path)
 
-        from peft import PeftModel
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        base_model = AutoModelForCausalLM.from_pretrained(
-            str(base_model_path),
-            dtype="auto",
-            device_map="auto",
-            offload_folder=str(offload_dir),
-        )
-        model = PeftModel.from_pretrained(
-            base_model,
-            str(adapter_path),
-            offload_folder=str(offload_dir),
-        )
-        tokenizer = AutoTokenizer.from_pretrained(str(base_model_path))
-        return cls(
-            cast(CausalModel, model),
-            cast(Tokenizer, tokenizer),
+        model = VllmServeClient(
+            base_model_path,
+            adapter_path,
             batch_size=batch_size,
         )
+        extractor = cls(model, tokenizer=tokenizer, batch_size=batch_size)
+        try:
+            model.start()
+            # Fail here if every request would be rejected (e.g. unsupported schema).
+            model.generate(
+                extractor._prompt_ids("about:blank", ""),
+                eos_token_id=tokenizer.eos_token_id,
+            )
+        except Exception:
+            model.close()
+            raise
+        return extractor
 
-    def _format_prompt(self, url: str, content: str) -> str:
-        messages: list[ChatMessage] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Page URL: {url}\n\nCleaned HTML:\n{content}",
-            },
-        ]
-        return self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
+    def close(self) -> None:
+        self.model.close()
 
-    def _generate(self, prompts: list[str]) -> list[str]:
-        tokenized = self.tokenizer(
-            prompts, return_tensors="pt", padding=True
-        ).to(self.model.device)
-        inputs = {name: tokenized[name] for name in tokenized}
-        input_width = inputs["input_ids"].shape[1]
-        generated = self.model.generate(
-            **inputs,
-            max_new_tokens=self.max_new_tokens,
-            do_sample=False,
-            pad_token_id=self.tokenizer.pad_token_id,
-            use_cache=True,
-        )
-        return self.tokenizer.batch_decode(
-            generated[:, input_width:], skip_special_tokens=True
-        )
+    def _prompt_ids(self, url: str, content: str) -> list[int]:
+        """Render the prompt exactly as in training, truncating long content."""
+        with self._tokenizer_lock:
+            prompt_ids, truncated = render_prompt_ids(
+                self.tokenizer, url, content, MAX_PROMPT_TOKENS
+            )
+        # Transformers 5 can return a mapping here, which would yield string keys.
+        assert all(isinstance(token_id, int) for token_id in prompt_ids)
+        if truncated:
+            logger.warning("Truncated HTML for page %s", url)
+        return prompt_ids
+
+    def _extract_page(self, page: PageContent) -> ProductResult:
+        url = page["url"]
+        if page["html"] is None:
+            return _empty_result()
+        try:
+            prompt_ids = self._prompt_ids(url, page["html"])
+        except ValueError:
+            logger.exception("Could not build a prompt for page %s", url)
+            return _empty_result()
+        try:
+            completion = self.model.generate(
+                prompt_ids, eos_token_id=self.tokenizer.eos_token_id
+            )
+        except RequestRejectedError:
+            logger.exception("Inference failed for page %s", url)
+            return _empty_result()
+        if completion["finish_reason"] == "length":
+            logger.warning(
+                "Model output was cut off at %d tokens for page %s", MAX_NEW_TOKENS, url
+            )
+        return parse_product_response(completion["text"], url)
 
     def extract(self, pages: Sequence[PageContent]) -> list[ProductResult]:
-        """Return one product result per page, preserving input order."""
-        results: list[ProductResult] = []
-        valid_pages = [page for page in pages if page["html"] is not None]
-        valid_results: list[ProductResult] = []
+        """Return one product result per page, preserving input order.
 
-        for offset in range(0, len(valid_pages), self.batch_size):
-            batch = valid_pages[offset : offset + self.batch_size]
-            prompts = [
-                self._format_prompt(page["url"], cast(str, page["html"]))
-                for page in batch
-            ]
-            try:
-                responses = self._generate(prompts)
-                if len(responses) != len(batch):
-                    raise ValueError("Inference returned an unexpected number of responses")
-                valid_results.extend(
-                    parse_product_response(response, page["url"])
-                    for page, response in zip(batch, responses, strict=True)
-                )
-            except Exception:
-                logger.exception(
-                    "Batched inference failed for %d pages; retrying individually",
-                    len(batch),
-                )
-                for page, prompt in zip(batch, prompts, strict=True):
-                    try:
-                        response = self._generate([prompt])[0]
-                        valid_results.append(
-                            parse_product_response(response, page["url"])
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Inference failed for page %s", page["url"]
-                        )
-                        valid_results.append(_empty_result())
-
-        valid_iter = iter(valid_results)
-        for page in pages:
-            results.append(next(valid_iter) if page["html"] is not None else _empty_result())
-        return results
+        Raises InferenceServerError if the server cannot be relied on.
+        """
+        with ThreadPoolExecutor(max_workers=self.batch_size) as executor:
+            return list(executor.map(self._extract_page, pages))
 
 
 def configured_batch_size() -> int:
