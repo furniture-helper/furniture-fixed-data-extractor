@@ -243,7 +243,7 @@ class ProductResponseTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            parse_product_response(response),
+            parse_product_response(response, "https://shop.example/item"),
             {
                 "name": "Chair",
                 "image_url": None,
@@ -255,8 +255,12 @@ class ProductResponseTests(unittest.TestCase):
         )
 
     def test_invalid_or_non_object_response_produces_null_fields(self) -> None:
+        page_url = "https://shop.example/item"
+        with patch("inference.logger.warning") as log_warning:
+            result = parse_product_response("not json", page_url)
+
         self.assertEqual(
-            parse_product_response("not json"),
+            result,
             {
                 "name": None,
                 "image_url": None,
@@ -265,6 +269,9 @@ class ProductResponseTests(unittest.TestCase):
                 "brand": None,
                 "attributes": None,
             },
+        )
+        log_warning.assert_called_once_with(
+            "Model response was not valid JSON for page %s", page_url
         )
 
     def test_extracts_pages_in_configured_batches_and_preserves_order(self) -> None:
@@ -327,6 +334,7 @@ class ProductResponseTests(unittest.TestCase):
         )
         self.assertEqual(model.generation_kwargs[0]["max_new_tokens"], 512)
         self.assertIs(model.generation_kwargs[0]["do_sample"], False)
+        self.assertIs(model.generation_kwargs[0]["use_cache"], True)
 
     def test_retries_failed_batch_per_page(self) -> None:
         model = FakeModel(

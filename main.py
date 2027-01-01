@@ -69,8 +69,14 @@ def main() -> None:
                     "Product inference failed; persisting NULL results"
                 )
 
-        for page in pages:
+        for index, page in enumerate(pages, start=1):
             result = product_results[page["url"]]
+            logger.info(
+                "Extracted product data for page %d/%d: %s",
+                index,
+                len(pages),
+                page["url"],
+            )
             database.upsert_product(
                 page["url"],
                 name=result["name"],

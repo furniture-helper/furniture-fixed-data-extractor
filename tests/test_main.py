@@ -51,6 +51,12 @@ class MainTests(unittest.TestCase):
             "https://shop.example/item",
             len("<html>product</html>"),
         )
+        log_info.assert_any_call(
+            "Extracted product data for page %d/%d: %s",
+            1,
+            1,
+            "https://shop.example/item",
+        )
         mock_extractor_factory.assert_called_once()
         database.upsert_product.assert_called_once_with(
             "https://shop.example/item",

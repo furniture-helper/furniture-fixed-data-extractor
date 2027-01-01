@@ -222,16 +222,16 @@ def _as_json_value(value: object) -> JSONValue | None:
     return None
 
 
-def parse_product_response(response: str) -> ProductResult:
+def parse_product_response(response: str, page_url: str) -> ProductResult:
     """Convert model JSON to database fields; absent and empty values become NULL."""
     try:
         decoded: object = json.loads(response)
     except (json.JSONDecodeError, TypeError):
-        logger.warning("Model response was not valid JSON")
+        logger.warning("Model response was not valid JSON for page %s", page_url)
         return _empty_result()
 
     if not isinstance(decoded, dict):
-        logger.warning("Model response JSON was not an object")
+        logger.warning("Model response JSON was not an object for page %s", page_url)
         return _empty_result()
 
     result = _empty_result()
@@ -257,7 +257,9 @@ def parse_product_response(response: str) -> ProductResult:
             result["attributes"] = parsed_attributes
 
     if all(value is None for value in result.values()):
-        logger.warning("Model response contained no usable product fields")
+        logger.warning(
+            "Model response contained no usable product fields for page %s", page_url
+        )
     return result
 
 
@@ -450,6 +452,7 @@ class ProductExtractor:
             max_new_tokens=self.max_new_tokens,
             do_sample=False,
             pad_token_id=self.tokenizer.pad_token_id,
+            use_cache=True,
         )
         return self.tokenizer.batch_decode(
             generated[:, input_width:], skip_special_tokens=True
@@ -471,18 +474,25 @@ class ProductExtractor:
                 responses = self._generate(prompts)
                 if len(responses) != len(batch):
                     raise ValueError("Inference returned an unexpected number of responses")
-                valid_results.extend(parse_product_response(response) for response in responses)
+                valid_results.extend(
+                    parse_product_response(response, page["url"])
+                    for page, response in zip(batch, responses, strict=True)
+                )
             except Exception:
                 logger.exception(
                     "Batched inference failed for %d pages; retrying individually",
                     len(batch),
                 )
-                for prompt in prompts:
+                for page, prompt in zip(batch, prompts, strict=True):
                     try:
                         response = self._generate([prompt])[0]
-                        valid_results.append(parse_product_response(response))
+                        valid_results.append(
+                            parse_product_response(response, page["url"])
+                        )
                     except Exception:
-                        logger.exception("Inference failed for one page")
+                        logger.exception(
+                            "Inference failed for page %s", page["url"]
+                        )
                         valid_results.append(_empty_result())
 
         valid_iter = iter(valid_results)
