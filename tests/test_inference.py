@@ -98,6 +98,61 @@ class FakeModel:
         return FakeTensor((count, 1), responses)
 
 
+class ModelLoadingTests(unittest.TestCase):
+    def test_from_s3_provides_offload_folder_to_model_and_adapter_loaders(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_dir = Path(temp_dir) / ".model"
+            adapter_path = cache_dir / "adapter"
+            base_model_path = cache_dir / "base"
+
+            base_loader = MagicMock(return_value=FakeModel([]))
+            adapter_loader = MagicMock(return_value=FakeModel([]))
+            tokenizer_loader = MagicMock(return_value=FakeTokenizer())
+
+            peft_module = ModuleType("peft")
+            peft_class = MagicMock()
+            peft_class.from_pretrained = adapter_loader
+            setattr(peft_module, "PeftModel", peft_class)
+
+            transformers_module = ModuleType("transformers")
+            model_class = MagicMock()
+            model_class.from_pretrained = base_loader
+            tokenizer_class = MagicMock()
+            tokenizer_class.from_pretrained = tokenizer_loader
+            setattr(transformers_module, "AutoModelForCausalLM", model_class)
+            setattr(transformers_module, "AutoTokenizer", tokenizer_class)
+
+            with (
+                patch("inference.MODEL_CACHE_DIR", cache_dir),
+                patch("inference._adapter_is_present", return_value=True),
+                patch("inference._base_model_is_present", return_value=True),
+                patch("inference._ensure_adapter", return_value=adapter_path),
+                patch.dict(
+                    "sys.modules",
+                    {"peft": peft_module, "transformers": transformers_module},
+                ),
+            ):
+                ProductExtractor.from_s3(
+                    None,
+                    s3_client=cast(ModelS3Client, MagicMock()),
+                    batch_size=1,
+                )
+
+            offload_dir = cache_dir / "offload"
+            self.assertTrue(offload_dir.is_dir())
+            base_loader.assert_called_once_with(
+                str(base_model_path),
+                dtype="auto",
+                device_map="auto",
+                offload_folder=str(offload_dir),
+            )
+            adapter_loader.assert_called_once_with(
+                base_loader.return_value,
+                str(adapter_path),
+                offload_folder=str(offload_dir),
+            )
+
+
 class PromptConstructionTests(unittest.TestCase):
     def test_schema_and_taxonomy_are_built_from_categories_file(self) -> None:
         schema_path = Path(__file__).parent.parent / "categories.schema.json"

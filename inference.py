@@ -393,6 +393,8 @@ class ProductExtractor:
     ) -> "ProductExtractor":
         cache_dir = MODEL_CACHE_DIR
         cache_dir.mkdir(parents=True, exist_ok=True)
+        offload_dir = cache_dir / "offload"
+        offload_dir.mkdir(parents=True, exist_ok=True)
         adapter_cached = _adapter_is_present(cache_dir / "adapter")
         base_model_cached = _base_model_is_present(cache_dir / "base")
         adapter_path = _ensure_adapter(
@@ -408,9 +410,16 @@ class ProductExtractor:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         base_model = AutoModelForCausalLM.from_pretrained(
-            str(base_model_path), torch_dtype="auto", device_map="auto"
+            str(base_model_path),
+            dtype="auto",
+            device_map="auto",
+            offload_folder=str(offload_dir),
         )
-        model = PeftModel.from_pretrained(base_model, str(adapter_path))
+        model = PeftModel.from_pretrained(
+            base_model,
+            str(adapter_path),
+            offload_folder=str(offload_dir),
+        )
         tokenizer = AutoTokenizer.from_pretrained(str(base_model_path))
         return cls(
             cast(CausalModel, model),
