@@ -88,7 +88,8 @@ class MainTests(unittest.TestCase):
         extractor.close.assert_called_once_with()
 
     @patch.dict(os.environ, {"MINIMIZED_HTML_BUCKET_NAME": "minimized-pages"})
-    @patch("main._PAGE_CHUNK_SIZE", 1)
+    @patch("main._BATCHES_PER_CHUNK", 1)
+    @patch("main.configured_batch_size", new=lambda: 1)
     @patch("main.ProductDatabase")
     @patch("main.boto3.client")
     @patch("main.ProductExtractor.from_s3")

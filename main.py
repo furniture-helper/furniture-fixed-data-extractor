@@ -14,7 +14,8 @@ from s3_storage import S3Client, retrieve_page_contents
 
 
 # Results are saved after each chunk, bounding the work lost if the job dies.
-_PAGE_CHUNK_SIZE = 32
+# Inference slots drain at the end of a chunk, so each spans several batches.
+_BATCHES_PER_CHUNK = 8
 
 
 def _process_chunk(
@@ -91,14 +92,16 @@ def main() -> None:
             )
         s3_client = boto3.client("s3")
         if pages:
+            batch_size = configured_batch_size()
             extractor = ProductExtractor.from_s3(
                 os.environ.get("MODEL_S3_PATH"),
                 s3_client=cast(ModelS3Client, s3_client),
-                batch_size=configured_batch_size(),
+                batch_size=batch_size,
             )
-            for offset in range(0, len(pages), _PAGE_CHUNK_SIZE):
+            chunk_size = batch_size * _BATCHES_PER_CHUNK
+            for offset in range(0, len(pages), chunk_size):
                 _process_chunk(
-                    pages[offset : offset + _PAGE_CHUNK_SIZE],
+                    pages[offset : offset + chunk_size],
                     offset=offset,
                     total=len(pages),
                     database=database,

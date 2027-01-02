@@ -45,6 +45,7 @@ The database schema shown in `prompt.md` is under `public`; `PG_SCHEMA` supplies
 - The prompt, truncation and output validation must match training: import them from `train_product_extraction_unsloth_qlora.py`, an unmodified copy from `furniture-ir-model` kept beside `categories.schema.json`. Never rewrite the prompt; re-copy both files after retraining.
 - Render token IDs with the adapter artifact's tokenizer and send those IDs to vLLM. Use an 8192-token context: 7680 prompt plus 512 new tokens, temperature 0.
 - Reject output that is not schema valid (NULL product fields); do not repair it.
+- The guided decoding schema pairs each category only with its own subcategories. Set `COMPARE_UNGUIDED_ON_REJECTION=true` to also log an unguided retry of rejected pages (diagnostic only, never persisted).
 - Truncate HTML from the end when it does not fit, and constrain output with the JSON schema.
 - Avoid processing URLs already present in `products_fixed_data`; its primary key is `url`.
 

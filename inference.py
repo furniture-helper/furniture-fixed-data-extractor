@@ -20,6 +20,7 @@ from database import JSONValue
 from logger import logger, page_id
 from s3_storage import PageContent
 from train_product_extraction_unsloth_qlora import (
+    CATEGORY_SUBCATEGORIES,
     OUTPUT_SCHEMA,
     parse_generated_json,
     render_prompt_ids,
@@ -38,6 +39,24 @@ _REJECTED_REQUEST_STATUSES = frozenset({400, 413, 422})
 VLLM_HOST = "127.0.0.1"
 VLLM_PORT = 8000
 VLLM_STARTUP_TIMEOUT_SECONDS = 600
+_LOGGED_OUTPUT_CHARACTERS = 1000
+# One branch per category so decoding cannot pair it with another's subcategory.
+# Property order matches OUTPUT_SCHEMA, and so the training targets.
+GUIDED_OUTPUT_SCHEMA: dict[str, object] = {
+    "anyOf": [
+        {
+            "type": "object",
+            "properties": {
+                **OUTPUT_SCHEMA["properties"],
+                "product_category": {"type": "string", "enum": [category]},
+                "product_subcategory": {"type": "string", "enum": subcategories},
+            },
+            "required": OUTPUT_SCHEMA["required"],
+            "additionalProperties": False,
+        }
+        for category, subcategories in CATEGORY_SUBCATEGORIES.items()
+    ]
+}
 
 
 class ProductResult(TypedDict):
@@ -97,7 +116,9 @@ class RequestRejectedError(RuntimeError):
 
 
 class InferenceClient(Protocol):
-    def generate(self, prompt_ids: list[int], *, eos_token_id: int) -> Completion: ...
+    def generate(
+        self, prompt_ids: list[int], *, eos_token_id: int, guided: bool = True
+    ) -> Completion: ...
 
     def close(self) -> None: ...
 
@@ -209,20 +230,21 @@ class VllmServeClient:
             raise InferenceServerError("vLLM returned a non-object response")
         return cast(dict[object, object], decoded)
 
-    def generate(self, prompt_ids: list[int], *, eos_token_id: int) -> Completion:
+    def generate(
+        self, prompt_ids: list[int], *, eos_token_id: int, guided: bool = True
+    ) -> Completion:
         # Token IDs are sent as-is so vLLM cannot re-tokenize or add a second BOS.
-        response_object = self._post(
-            "/v1/completions",
-            {
-                "model": "product-extractor",
-                "prompt": prompt_ids,
-                "max_tokens": MAX_NEW_TOKENS,
-                "temperature": 0.0,
-                "stop_token_ids": [eos_token_id],
-                "skip_special_tokens": True,
-                "guided_json": OUTPUT_SCHEMA,
-            },
-        )
+        payload: dict[str, object] = {
+            "model": "product-extractor",
+            "prompt": prompt_ids,
+            "max_tokens": MAX_NEW_TOKENS,
+            "temperature": 0.0,
+            "stop_token_ids": [eos_token_id],
+            "skip_special_tokens": True,
+        }
+        if guided:
+            payload["guided_json"] = GUIDED_OUTPUT_SCHEMA
+        response_object = self._post("/v1/completions", payload)
         choices = response_object.get("choices")
         if not isinstance(choices, list) or not choices:
             raise InferenceServerError("vLLM response did not contain a completion")
@@ -272,6 +294,36 @@ def _empty_result() -> ProductResult:
     }
 
 
+def _rejection_detail(response: str) -> str:
+    def reject_duplicate_keys(
+        pairs: list[tuple[str, JSONValue]],
+    ) -> dict[str, JSONValue]:
+        parsed: dict[str, JSONValue] = {}
+        for key, value in pairs:
+            if key in parsed:
+                raise ValueError(f"Duplicate JSON key: {key[:100]}")
+            parsed[key] = value
+        return parsed
+
+    try:
+        json.loads(response, object_pairs_hook=reject_duplicate_keys)
+    except ValueError as error:
+        return str(error)
+    return "Valid JSON that fails the field, type, or category checks"
+
+
+def _output_context(response: str) -> dict[str, str | int]:
+    """Describe rejected output for logs, keeping both ends to expose loops."""
+    return {
+        "detail": _rejection_detail(response),
+        "output_characters": len(response),
+        "output_start": response[:_LOGGED_OUTPUT_CHARACTERS],
+        "output_end": response[_LOGGED_OUTPUT_CHARACTERS:][
+            -_LOGGED_OUTPUT_CHARACTERS:
+        ],
+    }
+
+
 def parse_product_response(response: str, page_url: str) -> ProductResult:
     """Convert model JSON to database fields; empty values become NULL.
 
@@ -291,7 +343,11 @@ def _parse_product_response(
             "Rejected model response",
             extra={
                 "event": "inference.output_rejected",
-                "context": {"page_id": page_identifier, "reason": status},
+                "context": {
+                    "page_id": page_identifier,
+                    "reason": status,
+                    **_output_context(response),
+                },
             },
         )
         return _empty_result(), status
@@ -309,6 +365,7 @@ def _parse_product_response(
                 "context": {
                     "page_id": page_identifier,
                     "reason": "non_finite_number",
+                    **_output_context(response),
                 },
             },
         )
@@ -636,7 +693,40 @@ class ProductExtractor:
                 },
             },
         )
+        if (
+            outcome != "accepted"
+            and os.environ.get("COMPARE_UNGUIDED_ON_REJECTION") == "true"
+        ):
+            self._log_unguided_comparison(prompt_ids, identifier)
         return result
+
+    def _log_unguided_comparison(
+        self, prompt_ids: list[int], page_identifier: str
+    ) -> None:
+        """Log how a rejected page fares without guided_json; never persisted."""
+        try:
+            completion = self.model.generate(
+                prompt_ids,
+                eos_token_id=self.tokenizer.eos_token_id,
+                guided=False,
+            )
+        except RequestRejectedError:
+            return
+        _, json_valid, schema_valid = parse_generated_json(completion["text"])
+        logger.info(
+            "Compared rejected page without guided decoding",
+            extra={
+                "event": "inference.unguided_comparison",
+                "context": {
+                    "page_id": page_identifier,
+                    "json_valid": json_valid,
+                    "schema_valid": schema_valid,
+                    "finish_reason": completion["finish_reason"],
+                    "completion_tokens": completion["completion_tokens"],
+                    **({} if schema_valid else _output_context(completion["text"])),
+                },
+            },
+        )
 
     def extract(self, pages: Sequence[PageContent]) -> list[ProductResult]:
         """Return one product result per page, preserving input order.

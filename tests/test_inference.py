@@ -90,7 +90,9 @@ class FakeModel:
         self.failed_urls = failed_urls or set()
         self.prompts: list[list[int]] = []
 
-    def generate(self, prompt_ids: list[int], *, eos_token_id: int) -> Completion:
+    def generate(
+        self, prompt_ids: list[int], *, eos_token_id: int, guided: bool = True
+    ) -> Completion:
         self.prompts.append(prompt_ids)
         prompt = "".join(chr(token_id) for token_id in prompt_ids)
         page_url = prompt.splitlines()[0].removeprefix("Page URL: ")
@@ -186,7 +188,15 @@ class VllmServeClientTests(unittest.TestCase):
         self.assertEqual(payload["stop_token_ids"], [128009])
         self.assertEqual(payload["max_tokens"], 512)
         self.assertEqual(payload["temperature"], 0.0)
-        self.assertEqual(payload["guided_json"], OUTPUT_SCHEMA)
+        branches = payload["guided_json"]["anyOf"]
+        furniture = next(
+            branch["properties"]
+            for branch in branches
+            if branch["properties"]["product_category"]["enum"]
+            == ["Furniture & Bedding"]
+        )
+        self.assertNotIn("Laptops", furniture["product_subcategory"]["enum"])
+        self.assertEqual(list(furniture), list(OUTPUT_SCHEMA["properties"]))
 
     def test_close_requests_graceful_shutdown_before_forcing_process_exit(self) -> None:
         client = VllmServeClient(Path("base"), Path("adapter"), batch_size=1)
@@ -213,6 +223,28 @@ class VllmServeClientTests(unittest.TestCase):
 
 
 class ProductResponseTests(unittest.TestCase):
+    @patch.dict("os.environ", {"COMPARE_UNGUIDED_ON_REJECTION": "true"})
+    def test_logs_rejected_output_and_compares_without_guidance(self) -> None:
+        url = "https://shop.example/item"
+        model = FakeModel({url: '{"a":1,"a":2}'})
+        extractor = ProductExtractor(model, tokenizer=FakeTokenizer(), batch_size=1)
+
+        with self.assertLogs("product_data_extractor") as logs:
+            result = extractor.extract(
+                [{"url": url, "s3_key": "item.html", "html": "<p/>"}]
+            )
+
+        contexts = {
+            record.__dict__["event"]: record.__dict__["context"]
+            for record in logs.records
+        }
+        self.assertIsNone(result[0]["name"])
+        self.assertEqual(
+            contexts["inference.output_rejected"]["detail"], "Duplicate JSON key: a"
+        )
+        self.assertFalse(contexts["inference.unguided_comparison"]["schema_valid"])
+        self.assertEqual(len(model.prompts), 2)
+
     def test_maps_training_schema_and_converts_empty_values_to_null(self) -> None:
         self.assertEqual(
             parse_product_response(model_output("Chair"), "https://shop.example/item"),
