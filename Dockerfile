@@ -14,8 +14,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN python -m pip install --no-cache-dir -r requirements.txt \
-    && python -c "import bitsandbytes, torch, vllm; print(f'vLLM {vllm.__version__}, PyTorch {torch.__version__}, CUDA {torch.version.cuda}')"
+RUN python3 -m pip install --no-cache-dir -r requirements.txt \
+    && python3 -c "import bitsandbytes, torch, vllm; print(f'vLLM {vllm.__version__}, PyTorch {torch.__version__}, CUDA {torch.version.cuda}')"
 
 COPY categories.schema.json database.py inference.py logger.py main.py s3_storage.py train_product_extraction_unsloth_qlora.py ./
 
@@ -35,7 +35,7 @@ RUN --mount=type=secret,id=aws_credentials,target=/run/secrets/aws_credentials,r
     AWS_SHARED_CREDENTIALS_FILE=/run/secrets/aws_credentials \
     AWS_CONFIG_FILE=/run/secrets/aws_config \
     HF_HOME=/tmp/huggingface \
-    python - <<'PY'
+    python3 - <<'PY'
 import os
 import shutil
 from pathlib import Path
@@ -94,4 +94,4 @@ if not _base_model_is_present(base_model_path):
 shutil.rmtree(Path(os.environ["HF_HOME"]), ignore_errors=True)
 PY
 
-ENTRYPOINT ["python", "main.py"]
+ENTRYPOINT ["python3", "main.py"]
