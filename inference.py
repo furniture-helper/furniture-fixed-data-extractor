@@ -40,6 +40,7 @@ VLLM_HOST = "127.0.0.1"
 VLLM_PORT = 8000
 VLLM_STARTUP_TIMEOUT_SECONDS = 600
 _LOGGED_OUTPUT_CHARACTERS = 1000
+RETRY_REPETITION_PENALTY = 1.05
 # One branch per category so decoding cannot pair it with another's subcategory.
 # Property order matches OUTPUT_SCHEMA, and so the training targets.
 GUIDED_OUTPUT_SCHEMA: dict[str, object] = {
@@ -117,7 +118,13 @@ class RequestRejectedError(RuntimeError):
 
 class InferenceClient(Protocol):
     def generate(
-        self, prompt_ids: list[int], *, eos_token_id: int, guided: bool = True
+        self,
+        prompt_ids: list[int],
+        *,
+        eos_token_id: int,
+        guided: bool = True,
+        max_tokens: int = MAX_NEW_TOKENS,
+        repetition_penalty: float = 1.0,
     ) -> Completion: ...
 
     def close(self) -> None: ...
@@ -231,14 +238,21 @@ class VllmServeClient:
         return cast(dict[object, object], decoded)
 
     def generate(
-        self, prompt_ids: list[int], *, eos_token_id: int, guided: bool = True
+        self,
+        prompt_ids: list[int],
+        *,
+        eos_token_id: int,
+        guided: bool = True,
+        max_tokens: int = MAX_NEW_TOKENS,
+        repetition_penalty: float = 1.0,
     ) -> Completion:
         # Token IDs are sent as-is so vLLM cannot re-tokenize or add a second BOS.
         payload: dict[str, object] = {
             "model": "product-extractor",
             "prompt": prompt_ids,
-            "max_tokens": MAX_NEW_TOKENS,
+            "max_tokens": max_tokens,
             "temperature": 0.0,
+            "repetition_penalty": repetition_penalty,
             "stop_token_ids": [eos_token_id],
             "skip_special_tokens": True,
         }
@@ -334,7 +348,7 @@ def parse_product_response(response: str, page_url: str) -> ProductResult:
 
 
 def _parse_product_response(
-    response: str, page_identifier: str
+    response: str, page_identifier: str, attempt: str = "guided"
 ) -> tuple[ProductResult, InferenceOutcome]:
     parsed, json_valid, schema_valid = parse_generated_json(response)
     if not schema_valid:
@@ -345,6 +359,7 @@ def _parse_product_response(
                 "event": "inference.output_rejected",
                 "context": {
                     "page_id": page_identifier,
+                    "attempt": attempt,
                     "reason": status,
                     **_output_context(response),
                 },
@@ -364,6 +379,7 @@ def _parse_product_response(
                 "event": "inference.output_rejected",
                 "context": {
                     "page_id": page_identifier,
+                    "attempt": attempt,
                     "reason": "non_finite_number",
                     **_output_context(response),
                 },
@@ -628,55 +644,80 @@ class ProductExtractor:
                 },
             )
             return _empty_result()
-        try:
-            inference_started_at = time.monotonic()
-            completion = self.model.generate(
-                prompt_ids, eos_token_id=self.tokenizer.eos_token_id
-            )
-        except RequestRejectedError:
-            logger.warning(
-                "Inference request was rejected",
-                extra={
-                    "event": "inference.page_completed",
-                    "context": {
-                        "page_id": identifier,
-                        "outcome": "request_rejected",
-                        "prompt_tokens": len(prompt_ids),
-                        "inference_seconds": round(
-                            time.monotonic() - inference_started_at, 3
-                        ),
+        return self._infer_with_retries(prompt_ids, identifier)
+
+    def _infer_with_retries(
+        self, prompt_ids: list[int], identifier: str
+    ) -> ProductResult:
+        """Retry rejected output with other decoding settings; first valid wins."""
+        # Short prompts leave room for long attribute lists without truncating more.
+        retry_max_tokens = MAX_MODEL_LEN - len(prompt_ids)
+        attempts: tuple[tuple[str, bool, int, float], ...] = (
+            ("guided", True, MAX_NEW_TOKENS, 1.0),
+            ("unguided", False, MAX_NEW_TOKENS, 1.0),
+            ("penalized", True, retry_max_tokens, RETRY_REPETITION_PENALTY),
+        )
+        started_at = time.monotonic()
+        result = _empty_result()
+        outcome: InferenceOutcome | Literal["request_rejected"] = "request_rejected"
+        completion: Completion | None = None
+        final_attempt = attempts[0][0]
+        for attempt, guided, max_tokens, repetition_penalty in attempts:
+            try:
+                completion = self.model.generate(
+                    prompt_ids,
+                    eos_token_id=self.tokenizer.eos_token_id,
+                    guided=guided,
+                    max_tokens=max_tokens,
+                    repetition_penalty=repetition_penalty,
+                )
+            except RequestRejectedError:
+                logger.warning(
+                    "Inference request was rejected",
+                    extra={
+                        "event": "inference.request_rejected",
+                        "context": {"page_id": identifier, "attempt": attempt},
                     },
-                },
-            )
-            return _empty_result()
-        except InferenceServerError:
-            logger.error(
-                "Inference server failed",
-                extra={
-                    "event": "inference.server_failure",
-                    "context": {
-                        "page_id": identifier,
-                        "prompt_tokens": len(prompt_ids),
-                        "inference_seconds": round(
-                            time.monotonic() - inference_started_at, 3
-                        ),
+                )
+                # A page the server refuses outright is not worth retrying.
+                if completion is None:
+                    break
+                continue
+            except InferenceServerError:
+                logger.error(
+                    "Inference server failed",
+                    extra={
+                        "event": "inference.server_failure",
+                        "context": {
+                            "page_id": identifier,
+                            "attempt": attempt,
+                            "prompt_tokens": len(prompt_ids),
+                            "inference_seconds": round(
+                                time.monotonic() - started_at, 3
+                            ),
+                        },
                     },
-                },
-            )
-            raise
-        if completion["finish_reason"] == "length":
-            logger.warning(
-                "Model output reached the token limit",
-                extra={
-                    "event": "inference.output_truncated",
-                    "context": {
-                        "page_id": identifier,
-                        "max_new_tokens": MAX_NEW_TOKENS,
-                        "completion_tokens": completion["completion_tokens"],
+                )
+                raise
+            final_attempt = attempt
+            if completion["finish_reason"] == "length":
+                logger.warning(
+                    "Model output reached the token limit",
+                    extra={
+                        "event": "inference.output_truncated",
+                        "context": {
+                            "page_id": identifier,
+                            "attempt": attempt,
+                            "max_new_tokens": max_tokens,
+                            "completion_tokens": completion["completion_tokens"],
+                        },
                     },
-                },
+                )
+            result, outcome = _parse_product_response(
+                completion["text"], identifier, attempt
             )
-        result, outcome = _parse_product_response(completion["text"], identifier)
+            if outcome == "accepted":
+                break
         logger.info(
             "Inference page completed",
             extra={
@@ -684,49 +725,19 @@ class ProductExtractor:
                 "context": {
                     "page_id": identifier,
                     "outcome": outcome,
+                    "attempt": final_attempt,
                     "prompt_tokens": len(prompt_ids),
-                    "completion_tokens": completion["completion_tokens"],
-                    "finish_reason": completion["finish_reason"],
-                    "inference_seconds": round(
-                        time.monotonic() - inference_started_at, 3
+                    "completion_tokens": (
+                        completion["completion_tokens"] if completion else None
                     ),
+                    "finish_reason": (
+                        completion["finish_reason"] if completion else None
+                    ),
+                    "inference_seconds": round(time.monotonic() - started_at, 3),
                 },
             },
         )
-        if (
-            outcome != "accepted"
-            and os.environ.get("COMPARE_UNGUIDED_ON_REJECTION") == "true"
-        ):
-            self._log_unguided_comparison(prompt_ids, identifier)
         return result
-
-    def _log_unguided_comparison(
-        self, prompt_ids: list[int], page_identifier: str
-    ) -> None:
-        """Log how a rejected page fares without guided_json; never persisted."""
-        try:
-            completion = self.model.generate(
-                prompt_ids,
-                eos_token_id=self.tokenizer.eos_token_id,
-                guided=False,
-            )
-        except RequestRejectedError:
-            return
-        _, json_valid, schema_valid = parse_generated_json(completion["text"])
-        logger.info(
-            "Compared rejected page without guided decoding",
-            extra={
-                "event": "inference.unguided_comparison",
-                "context": {
-                    "page_id": page_identifier,
-                    "json_valid": json_valid,
-                    "schema_valid": schema_valid,
-                    "finish_reason": completion["finish_reason"],
-                    "completion_tokens": completion["completion_tokens"],
-                    **({} if schema_valid else _output_context(completion["text"])),
-                },
-            },
-        )
 
     def extract(self, pages: Sequence[PageContent]) -> list[ProductResult]:
         """Return one product result per page, preserving input order.

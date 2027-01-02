@@ -91,7 +91,13 @@ class FakeModel:
         self.prompts: list[list[int]] = []
 
     def generate(
-        self, prompt_ids: list[int], *, eos_token_id: int, guided: bool = True
+        self,
+        prompt_ids: list[int],
+        *,
+        eos_token_id: int,
+        guided: bool = True,
+        max_tokens: int = 512,
+        repetition_penalty: float = 1.0,
     ) -> Completion:
         self.prompts.append(prompt_ids)
         prompt = "".join(chr(token_id) for token_id in prompt_ids)
@@ -223,10 +229,16 @@ class VllmServeClientTests(unittest.TestCase):
 
 
 class ProductResponseTests(unittest.TestCase):
-    @patch.dict("os.environ", {"COMPARE_UNGUIDED_ON_REJECTION": "true"})
-    def test_logs_rejected_output_and_compares_without_guidance(self) -> None:
+    def test_retries_rejected_output_until_one_attempt_is_valid(self) -> None:
         url = "https://shop.example/item"
-        model = FakeModel({url: '{"a":1,"a":2}'})
+        invalid: Completion = {
+            "text": '{"a":1,"a":2}',
+            "finish_reason": "stop",
+            "completion_tokens": 4,
+        }
+        valid: Completion = {**invalid, "text": model_output("Chair")}
+        model = MagicMock()
+        model.generate.side_effect = [invalid, invalid, valid]
         extractor = ProductExtractor(model, tokenizer=FakeTokenizer(), batch_size=1)
 
         with self.assertLogs("product_data_extractor") as logs:
@@ -234,16 +246,15 @@ class ProductResponseTests(unittest.TestCase):
                 [{"url": url, "s3_key": "item.html", "html": "<p/>"}]
             )
 
-        contexts = {
-            record.__dict__["event"]: record.__dict__["context"]
-            for record in logs.records
-        }
-        self.assertIsNone(result[0]["name"])
+        self.assertEqual(result[0]["name"], "Chair")
+        calls = [call.kwargs for call in model.generate.call_args_list]
+        self.assertEqual([call["guided"] for call in calls], [True, False, True])
+        self.assertGreater(calls[2]["max_tokens"], calls[0]["max_tokens"])
+        self.assertGreater(calls[2]["repetition_penalty"], 1.0)
         self.assertEqual(
-            contexts["inference.output_rejected"]["detail"], "Duplicate JSON key: a"
+            logs.records[0].__dict__["context"]["detail"], "Duplicate JSON key: a"
         )
-        self.assertFalse(contexts["inference.unguided_comparison"]["schema_valid"])
-        self.assertEqual(len(model.prompts), 2)
+        self.assertEqual(logs.records[-1].__dict__["context"]["attempt"], "penalized")
 
     def test_maps_training_schema_and_converts_empty_values_to_null(self) -> None:
         self.assertEqual(
