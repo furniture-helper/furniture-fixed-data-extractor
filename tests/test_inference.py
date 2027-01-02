@@ -3,6 +3,7 @@ import signal
 import shutil
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from email.message import Message
@@ -22,6 +23,7 @@ from inference import (
     MAX_PROMPT_TOKENS,
     ModelS3Client,
     ProductExtractor,
+    ProductResult,
     RequestRejectedError,
     VllmServeClient,
     _ensure_adapter,
@@ -77,6 +79,14 @@ def make_extractor(model: object, *, batch_size: int = 1) -> ProductExtractor:
         tokenizer=cast(ChatTokenizer, FakeTokenizer()),
         batch_size=batch_size,
     )
+
+
+def extract_all(
+    extractor: ProductExtractor, pages: list[PageContent]
+) -> list[ProductResult]:
+    """Run extraction and return results in input order."""
+    results = {page["url"]: result for page, result in extractor.extract(pages)}
+    return [results[page["url"]] for page in pages]
 
 
 class FakeModel:
@@ -240,8 +250,9 @@ class ProductResponseTests(unittest.TestCase):
         extractor = ProductExtractor(model, tokenizer=FakeTokenizer(), batch_size=1)
 
         with self.assertLogs("product_data_extractor") as logs:
-            result = extractor.extract(
-                [{"url": url, "s3_key": "item.html", "html": "<h1><b>Ch</b>air</h1>"}]
+            result = extract_all(
+                extractor,
+                [{"url": url, "s3_key": "item.html", "html": "<h1><b>Ch</b>air</h1>"}],
             )
 
         self.assertEqual(result[0]["name"], "Chair")
@@ -273,17 +284,68 @@ class ProductResponseTests(unittest.TestCase):
                 model, tokenizer=FakeTokenizer(), batch_size=1
             )
 
-            result = extractor.extract(
+            result = extract_all(
+                extractor,
                 [
                     {
                         "url": "https://shop.example/item",
                         "s3_key": "item.html",
                         "html": '<h1>Chair</h1><img src="/chair.jpg">',
                     }
-                ]
+                ],
             )
 
             self.assertIsNone(result[0]["name"])
+
+    def test_accepts_penalized_image_url_that_is_percent_encoded_on_the_page(
+        self,
+    ) -> None:
+        invalid: Completion = {
+            "text": "{",
+            "finish_reason": "stop",
+            "completion_tokens": 1,
+        }
+        image_url = "https://cdn.example/chair--primary.png"
+        model = MagicMock()
+        model.generate.side_effect = [
+            invalid,
+            {**invalid, "text": model_output("Chair", image_url=image_url)},
+        ]
+        html = (
+            '<h1>Chair</h1><img src="/_next/image/'
+            '?url=https%3A%2F%2Fcdn.example%2Fchair--primary.png&amp;w=64">'
+        )
+
+        with patch("inference.logger.warning"):
+            result = extract_all(
+                make_extractor(model),
+                [{"url": "https://shop.example/item", "html": html}],
+            )
+
+        self.assertEqual(result[0]["image_url"], image_url)
+
+    def test_slow_page_does_not_hold_back_the_others(self) -> None:
+        release = threading.Event()
+        pages: list[PageContent] = [
+            {"url": f"https://shop.example/{index}", "html": "<p>Chair</p>"}
+            for index in range(6)
+        ]
+        model = FakeModel({page["url"]: model_output("Chair") for page in pages})
+        generate = model.generate
+
+        def slow_first(prompt_ids: list[int], **kwargs: object) -> Completion:
+            if "shop.example/0" in "".join(map(chr, prompt_ids)):
+                release.wait(timeout=5)
+            return generate(prompt_ids, **kwargs)
+
+        model.generate = slow_first
+        stream = make_extractor(model, batch_size=2).extract(pages)
+
+        finished = [next(stream)[0]["url"] for _ in range(5)]
+        release.set()
+        finished.append(next(stream)[0]["url"])
+
+        self.assertEqual(finished[-1], "https://shop.example/0")
 
     def test_maps_training_schema_and_converts_empty_values_to_null(self) -> None:
         self.assertEqual(
@@ -324,7 +386,7 @@ class ProductResponseTests(unittest.TestCase):
             {"url": "https://shop.example/second", "html": "<p>Second</p>"},
         ]
 
-        results = make_extractor(model, batch_size=2).extract(pages)
+        results = extract_all(make_extractor(model, batch_size=2), pages)
 
         self.assertEqual([result["name"] for result in results], ["First", "Second"])
         expected = build_messages("https://shop.example/first", "<p>First</p>")
@@ -335,7 +397,7 @@ class ProductResponseTests(unittest.TestCase):
         model = FakeModel({url: model_output("Chair")})
 
         with patch("inference.logger.info") as log_info:
-            make_extractor(model).extract([{"url": url, "html": "<p>Chair</p>"}])
+            extract_all(make_extractor(model), [{"url": url, "html": "<p>Chair</p>"}])
 
         log_info.assert_called_once()
         args, kwargs = log_info.call_args
@@ -358,7 +420,7 @@ class ProductResponseTests(unittest.TestCase):
         ]
 
         with patch("inference.logger.warning"):
-            results = make_extractor(model, batch_size=2).extract(pages)
+            results = extract_all(make_extractor(model, batch_size=2), pages)
 
         self.assertEqual([result["name"] for result in results], [None, "Second"])
         self.assertEqual(len(model.prompts), 2)
@@ -368,8 +430,9 @@ class ProductResponseTests(unittest.TestCase):
         model.generate.side_effect = InferenceServerError("server died")
 
         with self.assertRaises(InferenceServerError):
-            make_extractor(model).extract(
-                [{"url": "https://shop.example/a", "html": "<p>A</p>"}]
+            extract_all(
+                make_extractor(model),
+                [{"url": "https://shop.example/a", "html": "<p>A</p>"}],
             )
 
     def test_truncates_oversized_html_to_fit_the_context(self) -> None:
@@ -377,8 +440,9 @@ class ProductResponseTests(unittest.TestCase):
         model = FakeModel({url: model_output("Long")})
 
         with patch("inference.logger.warning") as log_warning:
-            results = make_extractor(model).extract(
-                [{"url": url, "html": "x" * (MAX_PROMPT_TOKENS * 3)}]
+            results = extract_all(
+                make_extractor(model),
+                [{"url": url, "html": "x" * (MAX_PROMPT_TOKENS * 3)}],
             )
 
         self.assertEqual(results[0]["name"], "Long")

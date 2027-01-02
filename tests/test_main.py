@@ -31,16 +31,15 @@ class MainTests(unittest.TestCase):
 
         mock_s3_client.return_value.get_object.side_effect = get_object
         extractor = mock_extractor_factory.return_value
-        extractor.extract.return_value = [
-            {
-                "name": "Chair",
-                "image_url": "https://shop.example/chair.jpg",
-                "category": "Furniture & Bedding",
-                "subcategory": "Sofas & Chairs",
-                "brand": "Example",
-                "attributes": {"color": "blue"},
-            }
-        ]
+        result = {
+            "name": "Chair",
+            "image_url": "https://shop.example/chair.jpg",
+            "category": "Furniture & Bedding",
+            "subcategory": "Sofas & Chairs",
+            "brand": "Example",
+            "attributes": {"color": "blue"},
+        }
+        extractor.extract.side_effect = lambda pages: [(page, result) for page in pages]
 
         with patch("main.logger.info") as log_info:
             main()
@@ -110,10 +109,12 @@ class MainTests(unittest.TestCase):
         empty_result = dict.fromkeys(
             ("name", "image_url", "category", "subcategory", "brand", "attributes")
         )
-        mock_extractor_factory.return_value.extract.side_effect = [
-            [empty_result],
-            InferenceServerError("server died"),
-        ]
+
+        def extract(pages):
+            yield next(iter(pages)), empty_result
+            raise InferenceServerError("server died")
+
+        mock_extractor_factory.return_value.extract.side_effect = extract
 
         with self.assertRaises(InferenceServerError):
             main()

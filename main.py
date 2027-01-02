@@ -1,4 +1,5 @@
 import os
+from collections.abc import Iterator
 from typing import cast
 
 import boto3
@@ -10,53 +11,48 @@ from inference import (
     configured_batch_size,
 )
 from logger import logger, page_id
-from s3_storage import S3Client, retrieve_page_contents
+from s3_storage import PageContent, S3Client, retrieve_page_contents
 
 
-# Results are saved after each chunk, bounding the work lost if the job dies.
-# Inference slots drain at the end of a chunk, so each spans several batches.
+# Results are saved in chunks, bounding the work lost if the job dies.
 _BATCHES_PER_CHUNK = 8
 
 
-def _process_chunk(
+def _page_contents(
     pages: list[PageToProcess],
+    *,
+    download_size: int,
+    bucket_name: str,
+    s3_client: S3Client,
+) -> Iterator[PageContent]:
+    """Download pages a few at a time, as inference asks for them."""
+    for start in range(0, len(pages), download_size):
+        for page in retrieve_page_contents(
+            pages[start : start + download_size],
+            bucket_name=bucket_name,
+            s3_client=s3_client,
+        ):
+            if page["html"] is not None:
+                logger.info(
+                    "Retrieved minimized page content",
+                    extra={
+                        "event": "page.content_retrieved",
+                        "context": {
+                            "page_id": page_id(page["url"]),
+                            "html_characters": len(page["html"]),
+                        },
+                    },
+                )
+            yield page
+
+
+def _save_chunk(
+    products: list[ProductUpsertParameters],
     *,
     offset: int,
     total: int,
     database: ProductDatabase,
-    extractor: ProductExtractor,
-    bucket_name: str,
-    s3_client: S3Client,
 ) -> None:
-    page_contents = retrieve_page_contents(
-        pages, bucket_name=bucket_name, s3_client=s3_client
-    )
-    for page in page_contents:
-        if page["html"] is not None:
-            logger.info(
-                "Retrieved minimized page content",
-                extra={
-                    "event": "page.content_retrieved",
-                    "context": {
-                        "page_id": page_id(page["url"]),
-                        "html_characters": len(page["html"]),
-                    },
-                },
-            )
-
-    results = extractor.extract(page_contents)
-    products: list[ProductUpsertParameters] = [
-        {
-            "url": page["url"],
-            "name": result["name"],
-            "image_url": result["image_url"],
-            "category": result["category"],
-            "subcategory": result["subcategory"],
-            "brand": result["brand"],
-            "attributes": result["attributes"],
-        }
-        for page, result in zip(page_contents, results, strict=True)
-    ]
     database.upsert_products(products)
     logger.info(
         "Persisted product inference chunk",
@@ -99,16 +95,32 @@ def main() -> None:
                 batch_size=batch_size,
             )
             chunk_size = batch_size * _BATCHES_PER_CHUNK
-            for offset in range(0, len(pages), chunk_size):
-                _process_chunk(
-                    pages[offset : offset + chunk_size],
-                    offset=offset,
-                    total=len(pages),
-                    database=database,
-                    extractor=extractor,
-                    bucket_name=bucket_name,
-                    s3_client=cast(S3Client, s3_client),
+            contents = _page_contents(
+                pages,
+                download_size=batch_size,
+                bucket_name=bucket_name,
+                s3_client=cast(S3Client, s3_client),
+            )
+            products: list[ProductUpsertParameters] = []
+            saved = 0
+            for page, result in extractor.extract(contents):
+                products.append(
+                    {
+                        "url": page["url"],
+                        "name": result["name"],
+                        "image_url": result["image_url"],
+                        "category": result["category"],
+                        "subcategory": result["subcategory"],
+                        "brand": result["brand"],
+                        "attributes": result["attributes"],
+                    }
                 )
+                if len(products) == chunk_size or saved + len(products) == len(pages):
+                    _save_chunk(
+                        products, offset=saved, total=len(pages), database=database
+                    )
+                    saved += len(products)
+                    products = []
     finally:
         try:
             if extractor is not None:

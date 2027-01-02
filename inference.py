@@ -9,13 +9,14 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from http.client import HTTPException
+from itertools import islice
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from database import JSONValue
@@ -337,10 +338,11 @@ def _output_context(response: str) -> dict[str, str | int]:
 
 
 def _appears_on_page(value: str, url: str, html_content: str) -> bool:
-    """Whether a value was copied from the page, ignoring case and spacing."""
+    """Whether a value was copied from the page, ignoring case, spacing and encoding."""
 
     def normalize(text: str) -> str:
-        return " ".join(html.unescape(text).split()).casefold()
+        # Image URLs are often percent-encoded, e.g. /_next/image?url=https%3A%2F%2F...
+        return " ".join(unquote(html.unescape(text)).split()).casefold()
 
     sources = (
         url,
@@ -771,13 +773,28 @@ class ProductExtractor:
         )
         return result
 
-    def extract(self, pages: Sequence[PageContent]) -> list[ProductResult]:
-        """Return one product result per page, preserving input order.
+    def extract(
+        self, pages: Iterable[PageContent]
+    ) -> Iterator[tuple[PageContent, ProductResult]]:
+        """Yield each page with its result as soon as it finishes.
 
+        Pages are read ahead of the free slots so a slow page never idles the others.
         Raises InferenceServerError if the server cannot be relied on.
         """
-        with ThreadPoolExecutor(max_workers=self.batch_size) as executor:
-            return list(executor.map(self._extract_page, pages))
+        source = iter(pages)
+        pending: dict[Future[ProductResult], PageContent] = {}
+        executor = ThreadPoolExecutor(max_workers=self.batch_size)
+        try:
+            while True:
+                for page in islice(source, 2 * self.batch_size - len(pending)):
+                    pending[executor.submit(self._extract_page, page)] = page
+                if not pending:
+                    return
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield pending.pop(future), future.result()
+        finally:
+            executor.shutdown(cancel_futures=True)
 
 
 def configured_batch_size() -> int:

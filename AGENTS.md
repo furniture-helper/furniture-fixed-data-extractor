@@ -41,7 +41,7 @@ The database schema shown in `prompt.md` is under `public`; `PG_SCHEMA` supplies
 - Keep the identical system prompt and JSON schema before each page's HTML so vLLM can reuse the common prompt prefix.
 - Extract the product fields represented by `products_fixed_data`. Missing values must be `NULL` (including absent `attributes`); do not fabricate product data.
 - Persist one output row per selected URL. If inference produces no usable result or page-level extraction fails (rejected request, missing or undecodable S3 object), still insert the row with the product fields set to `NULL` and `last_inferred_at` set to the current timestamp.
-- On server or infrastructure failures, abort the run without writing rows for the affected pages so they are retried later. Results are saved in chunks.
+- On server or infrastructure failures, abort the run without writing rows for the affected pages so they are retried later. Pages are fed to inference continuously (never wait for a chunk to drain), and completed results are saved in chunks.
 - The prompt, truncation and output validation must match training: import them from `train_product_extraction_unsloth_qlora.py`, an unmodified copy from `furniture-ir-model` kept beside `categories.schema.json`. Never rewrite the prompt; re-copy both files after retraining.
 - Render token IDs with the adapter artifact's tokenizer and send those IDs to vLLM. Use an 8192-token context: 7680 prompt plus 512 new tokens, temperature 0.
 - Reject output that is not schema valid (NULL product fields); do not repair it.
