@@ -95,8 +95,6 @@ class FakeModel:
         prompt_ids: list[int],
         *,
         eos_token_id: int,
-        guided: bool = True,
-        max_tokens: int = 512,
         repetition_penalty: float = 1.0,
     ) -> Completion:
         self.prompts.append(prompt_ids)
@@ -238,23 +236,54 @@ class ProductResponseTests(unittest.TestCase):
         }
         valid: Completion = {**invalid, "text": model_output("Chair")}
         model = MagicMock()
-        model.generate.side_effect = [invalid, invalid, valid]
+        model.generate.side_effect = [invalid, valid]
         extractor = ProductExtractor(model, tokenizer=FakeTokenizer(), batch_size=1)
 
         with self.assertLogs("product_data_extractor") as logs:
             result = extractor.extract(
-                [{"url": url, "s3_key": "item.html", "html": "<p/>"}]
+                [{"url": url, "s3_key": "item.html", "html": "<h1><b>Ch</b>air</h1>"}]
             )
 
         self.assertEqual(result[0]["name"], "Chair")
-        calls = [call.kwargs for call in model.generate.call_args_list]
-        self.assertEqual([call["guided"] for call in calls], [True, False, True])
-        self.assertGreater(calls[2]["max_tokens"], calls[0]["max_tokens"])
-        self.assertGreater(calls[2]["repetition_penalty"], 1.0)
+        penalties = [
+            call.kwargs["repetition_penalty"]
+            for call in model.generate.call_args_list
+        ]
+        self.assertEqual(penalties[0], 1.0)
+        self.assertGreater(penalties[1], 1.0)
         self.assertEqual(
             logs.records[0].__dict__["context"]["detail"], "Duplicate JSON key: a"
         )
         self.assertEqual(logs.records[-1].__dict__["context"]["attempt"], "penalized")
+
+    def test_rejects_penalized_output_with_values_not_on_the_page(self) -> None:
+        invalid: Completion = {
+            "text": "{",
+            "finish_reason": "stop",
+            "completion_tokens": 1,
+        }
+        altered: list[Completion] = [
+            {**invalid, "text": model_output("Chairs")},
+            {**invalid, "text": model_output("Chair", image_url="/other.jpg")},
+        ]
+        for completion in altered:
+            model = MagicMock()
+            model.generate.side_effect = [invalid, completion]
+            extractor = ProductExtractor(
+                model, tokenizer=FakeTokenizer(), batch_size=1
+            )
+
+            result = extractor.extract(
+                [
+                    {
+                        "url": "https://shop.example/item",
+                        "s3_key": "item.html",
+                        "html": '<h1>Chair</h1><img src="/chair.jpg">',
+                    }
+                ]
+            )
+
+            self.assertIsNone(result[0]["name"])
 
     def test_maps_training_schema_and_converts_empty_values_to_null(self) -> None:
         self.assertEqual(

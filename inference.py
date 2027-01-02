@@ -1,5 +1,7 @@
+import html
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -74,6 +76,7 @@ InferenceOutcome = Literal[
     "invalid_json",
     "schema_invalid",
     "non_finite_number",
+    "not_on_page",
 ]
 
 
@@ -122,8 +125,6 @@ class InferenceClient(Protocol):
         prompt_ids: list[int],
         *,
         eos_token_id: int,
-        guided: bool = True,
-        max_tokens: int = MAX_NEW_TOKENS,
         repetition_penalty: float = 1.0,
     ) -> Completion: ...
 
@@ -242,22 +243,19 @@ class VllmServeClient:
         prompt_ids: list[int],
         *,
         eos_token_id: int,
-        guided: bool = True,
-        max_tokens: int = MAX_NEW_TOKENS,
         repetition_penalty: float = 1.0,
     ) -> Completion:
         # Token IDs are sent as-is so vLLM cannot re-tokenize or add a second BOS.
         payload: dict[str, object] = {
             "model": "product-extractor",
             "prompt": prompt_ids,
-            "max_tokens": max_tokens,
+            "max_tokens": MAX_NEW_TOKENS,
             "temperature": 0.0,
             "repetition_penalty": repetition_penalty,
             "stop_token_ids": [eos_token_id],
             "skip_special_tokens": True,
+            "guided_json": GUIDED_OUTPUT_SCHEMA,
         }
-        if guided:
-            payload["guided_json"] = GUIDED_OUTPUT_SCHEMA
         response_object = self._post("/v1/completions", payload)
         choices = response_object.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -336,6 +334,23 @@ def _output_context(response: str) -> dict[str, str | int]:
             -_LOGGED_OUTPUT_CHARACTERS:
         ],
     }
+
+
+def _appears_on_page(value: str, url: str, html_content: str) -> bool:
+    """Whether a value was copied from the page, ignoring case and spacing."""
+
+    def normalize(text: str) -> str:
+        return " ".join(html.unescape(text).split()).casefold()
+
+    sources = (
+        url,
+        html_content,
+        # Text split across tags, either between words or within one.
+        re.sub(r"<[^>]+>", " ", html_content),
+        re.sub(r"<[^>]+>", "", html_content),
+    )
+    wanted = normalize(value)
+    return any(wanted in normalize(source) for source in sources)
 
 
 def parse_product_response(response: str, page_url: str) -> ProductResult:
@@ -644,31 +659,24 @@ class ProductExtractor:
                 },
             )
             return _empty_result()
-        return self._infer_with_retries(prompt_ids, identifier)
+        return self._infer_with_retries(prompt_ids, url, page["html"])
 
     def _infer_with_retries(
-        self, prompt_ids: list[int], identifier: str
+        self, prompt_ids: list[int], url: str, html_content: str
     ) -> ProductResult:
-        """Retry rejected output with other decoding settings; first valid wins."""
-        # Short prompts leave room for long attribute lists without truncating more.
-        retry_max_tokens = MAX_MODEL_LEN - len(prompt_ids)
-        attempts: tuple[tuple[str, bool, int, float], ...] = (
-            ("guided", True, MAX_NEW_TOKENS, 1.0),
-            ("unguided", False, MAX_NEW_TOKENS, 1.0),
-            ("penalized", True, retry_max_tokens, RETRY_REPETITION_PENALTY),
-        )
+        """Retry rejected output once with a repetition penalty."""
+        identifier = page_id(url)
+        attempts = (("guided", 1.0), ("penalized", RETRY_REPETITION_PENALTY))
         started_at = time.monotonic()
         result = _empty_result()
         outcome: InferenceOutcome | Literal["request_rejected"] = "request_rejected"
         completion: Completion | None = None
         final_attempt = attempts[0][0]
-        for attempt, guided, max_tokens, repetition_penalty in attempts:
+        for attempt, repetition_penalty in attempts:
             try:
                 completion = self.model.generate(
                     prompt_ids,
                     eos_token_id=self.tokenizer.eos_token_id,
-                    guided=guided,
-                    max_tokens=max_tokens,
                     repetition_penalty=repetition_penalty,
                 )
             except RequestRejectedError:
@@ -708,7 +716,7 @@ class ProductExtractor:
                         "context": {
                             "page_id": identifier,
                             "attempt": attempt,
-                            "max_new_tokens": max_tokens,
+                            "max_new_tokens": MAX_NEW_TOKENS,
                             "completion_tokens": completion["completion_tokens"],
                         },
                     },
@@ -716,6 +724,30 @@ class ProductExtractor:
             result, outcome = _parse_product_response(
                 completion["text"], identifier, attempt
             )
+            # The penalty also discourages copying, so check copied values.
+            if (
+                attempt == "penalized"
+                and outcome == "accepted"
+                and not all(
+                    _appears_on_page(value, url, html_content)
+                    for value in (result["name"], result["image_url"])
+                    if value is not None
+                )
+            ):
+                logger.warning(
+                    "Rejected model response",
+                    extra={
+                        "event": "inference.output_rejected",
+                        "context": {
+                            "page_id": identifier,
+                            "attempt": attempt,
+                            "reason": "not_on_page",
+                            **_output_context(completion["text"]),
+                            "detail": "Name or image URL is not on the page",
+                        },
+                    },
+                )
+                result, outcome = _empty_result(), "not_on_page"
             if outcome == "accepted":
                 break
         logger.info(
