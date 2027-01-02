@@ -47,6 +47,8 @@ INNER JOIN {schema}.minimized_pages AS mp ON mp.url = pc.url
 INNER JOIN {schema}.pages AS p ON p.url = pc.url
 WHERE pc.type = 'product'
 AND p.is_active = TRUE
+AND p.s3_key NOT IN ('NOT_CRAWLED', 'REDIRECT')
+AND p.last_crawled_at >= NOW() - INTERVAL '14 days'
 AND NOT EXISTS (
     SELECT 1
     FROM {schema}.products_fixed_data AS pfd

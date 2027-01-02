@@ -9,7 +9,7 @@ Use `prompt.md` as the detailed source of requirements. Do not assume a language
 ## Input selection and source data
 
 - The authoritative classification table name is `public.page_classifications`.
-- Process URLs that have a row in `page_classifications` and `minimized_pages`, are active (`pages.is_active = true`), and do not yet have a row in `products_fixed_data`.
+- Process URLs that have a row in `page_classifications` and `minimized_pages`, are active (`pages.is_active = true`), have a `pages.s3_key` other than `NOT_CRAWLED` or `REDIRECT`, were crawled in the last 14 days (`pages.last_crawled_at`), and do not yet have a row in `products_fixed_data`.
 - Read the HTML object's S3 key from `minimized_pages.s3_key`, and the object from `MINIMIZED_HTML_BUCKET_NAME`. Do not substitute `page_classifications.s3_key`.
 - Only process pages with `page_classifications.type = 'product'`; the model was trained on product pages only.
 

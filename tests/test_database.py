@@ -51,6 +51,8 @@ class ProductDatabaseTests(unittest.TestCase):
         self.assertIn("NOT EXISTS", query)
         self.assertIn("pc.type = 'product'", query)
         self.assertIn("p.is_active = TRUE", query)
+        self.assertIn("p.s3_key NOT IN ('NOT_CRAWLED', 'REDIRECT')", query)
+        self.assertIn("p.last_crawled_at >= NOW() - INTERVAL '14 days'", query)
         self.assertEqual(connection.execute.call_args.args[1], {"limit": 25})
 
     def test_upserts_null_fields_and_updates_inference_timestamp(self) -> None:
