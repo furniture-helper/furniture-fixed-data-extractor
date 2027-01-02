@@ -3,13 +3,13 @@ from typing import cast
 
 import boto3
 
-from database import PageToProcess, ProductDatabase
+from database import PageToProcess, ProductDatabase, ProductUpsertParameters
 from inference import (
     ModelS3Client,
     ProductExtractor,
     configured_batch_size,
 )
-from logger import logger
+from logger import logger, page_id
 from s3_storage import S3Client, retrieve_page_contents
 
 
@@ -33,27 +33,42 @@ def _process_chunk(
     for page in page_contents:
         if page["html"] is not None:
             logger.info(
-                "Retrieved minimized page content for %s (%d characters)",
-                page["url"],
-                len(page["html"]),
+                "Retrieved minimized page content",
+                extra={
+                    "event": "page.content_retrieved",
+                    "context": {
+                        "page_id": page_id(page["url"]),
+                        "html_characters": len(page["html"]),
+                    },
+                },
             )
 
     results = extractor.extract(page_contents)
-    for index, (page, result) in enumerate(
-        zip(page_contents, results, strict=True), start=offset + 1
-    ):
-        logger.info(
-            "Extracted product data for page %d/%d: %s", index, total, page["url"]
-        )
-        database.upsert_product(
-            page["url"],
-            name=result["name"],
-            image_url=result["image_url"],
-            category=result["category"],
-            subcategory=result["subcategory"],
-            brand=result["brand"],
-            attributes=result["attributes"],
-        )
+    products: list[ProductUpsertParameters] = [
+        {
+            "url": page["url"],
+            "name": result["name"],
+            "image_url": result["image_url"],
+            "category": result["category"],
+            "subcategory": result["subcategory"],
+            "brand": result["brand"],
+            "attributes": result["attributes"],
+        }
+        for page, result in zip(page_contents, results, strict=True)
+    ]
+    database.upsert_products(products)
+    logger.info(
+        "Persisted product inference chunk",
+        extra={
+            "event": "database.chunk_committed",
+            "context": {
+                "first_page": offset + 1,
+                "last_page": offset + len(products),
+                "selected_pages": total,
+                "persisted_pages": len(products),
+            },
+        },
+    )
 
 
 def main() -> None:
@@ -62,6 +77,13 @@ def main() -> None:
     try:
         database.check_connection()
         pages = database.select_pages_to_process()
+        logger.info(
+            "Selected pages for product inference",
+            extra={
+                "event": "inference.run_started",
+                "context": {"selected_pages": len(pages)},
+            },
+        )
         bucket_name = os.environ.get("MINIMIZED_HTML_BUCKET_NAME")
         if not bucket_name:
             raise ValueError(
@@ -90,7 +112,16 @@ def main() -> None:
                 extractor.close()
         finally:
             database.close()
-    logger.info("Completed product inference run.")
+    logger.info(
+        "Completed product inference run",
+        extra={
+            "event": "inference.run_completed",
+            "context": {
+                "selected_pages": len(pages),
+                "persisted_pages": len(pages),
+            },
+        },
+    )
 
 
 if __name__ == "__main__":

@@ -1,22 +1,23 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
-from typing import Protocol, TypedDict, cast
+from typing import Literal, Protocol, TypedDict, cast
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from database import JSONValue
-from logger import logger
+from logger import logger, page_id
 from s3_storage import PageContent
 from train_product_extraction_unsloth_qlora import (
     OUTPUT_SCHEMA,
@@ -48,6 +49,14 @@ class ProductResult(TypedDict):
     attributes: JSONValue
 
 
+InferenceOutcome = Literal[
+    "accepted",
+    "invalid_json",
+    "schema_invalid",
+    "non_finite_number",
+]
+
+
 class ModelS3Client(Protocol):
     def download_file(self, Bucket: str, Key: str, Filename: str) -> None: ...
 
@@ -76,6 +85,7 @@ class ChatTokenizer(Protocol):
 class Completion(TypedDict):
     text: str
     finish_reason: str | None
+    completion_tokens: int | None
 
 
 class InferenceServerError(RuntimeError):
@@ -135,11 +145,15 @@ class VllmServeClient:
             "--gpu-memory-utilization",
             "0.9",
             "--enable-prefix-caching",
+            "--generation-config",
+            "vllm",
+            "--disable-log-requests",
         ]
 
     def start(self) -> None:
         if self.process is not None:
             raise RuntimeError("vLLM server has already been started")
+        started_at = time.monotonic()
         self.process = subprocess.Popen(self.command())
         deadline = time.monotonic() + VLLM_STARTUP_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
@@ -151,6 +165,17 @@ class VllmServeClient:
             try:
                 with urlopen(f"{self.base_url}/health", timeout=2) as response:
                     if response.status == 200:
+                        logger.info(
+                            "vLLM server is ready",
+                            extra={
+                                "event": "vllm.server_ready",
+                                "context": {
+                                    "startup_seconds": round(
+                                        time.monotonic() - started_at, 3
+                                    )
+                                },
+                            },
+                        )
                         return
             except (TimeoutError, URLError):
                 time.sleep(1)
@@ -209,15 +234,26 @@ class VllmServeClient:
         if not isinstance(content, str):
             raise InferenceServerError("vLLM completion text was not a string")
         finish_reason = choice.get("finish_reason")
+        usage = response_object.get("usage")
+        completion_tokens = (
+            usage.get("completion_tokens")
+            if isinstance(usage, dict)
+            and type(usage.get("completion_tokens")) is int
+            else None
+        )
         return {
             "text": content.strip(),
             "finish_reason": finish_reason if isinstance(finish_reason, str) else None,
+            "completion_tokens": completion_tokens,
         }
 
     def close(self) -> None:
         if self.process is None or self.process.poll() is not None:
             return
-        self.process.terminate()
+        if os.name == "posix":
+            self.process.send_signal(signal.SIGINT)
+        else:
+            self.process.terminate()
         try:
             self.process.wait(timeout=30)
         except subprocess.TimeoutExpired:
@@ -241,14 +277,24 @@ def parse_product_response(response: str, page_url: str) -> ProductResult:
 
     Output that is not schema valid is rejected as a whole, never repaired.
     """
+    result, _ = _parse_product_response(response, page_id(page_url))
+    return result
+
+
+def _parse_product_response(
+    response: str, page_identifier: str
+) -> tuple[ProductResult, InferenceOutcome]:
     parsed, json_valid, schema_valid = parse_generated_json(response)
     if not schema_valid:
+        status = "schema_invalid" if json_valid else "invalid_json"
         logger.warning(
-            "Rejected %s model response for page %s",
-            "schema-invalid" if json_valid else "invalid JSON",
-            page_url,
+            "Rejected model response",
+            extra={
+                "event": "inference.output_rejected",
+                "context": {"page_id": page_identifier, "reason": status},
+            },
         )
-        return _empty_result()
+        return _empty_result(), status
 
     decoded = cast(dict[str, JSONValue], parsed)
     attributes = decoded["attributes"]
@@ -256,20 +302,32 @@ def parse_product_response(response: str, page_url: str) -> ProductResult:
         # Overflowing numbers parse as infinity, which JSONB cannot store.
         json.dumps(attributes, allow_nan=False)
     except ValueError:
-        logger.warning("Rejected non-finite number for page %s", page_url)
-        return _empty_result()
+        logger.warning(
+            "Rejected model response",
+            extra={
+                "event": "inference.output_rejected",
+                "context": {
+                    "page_id": page_identifier,
+                    "reason": "non_finite_number",
+                },
+            },
+        )
+        return _empty_result(), "non_finite_number"
 
     def text_field(key: str) -> str | None:
         return cast(str, decoded[key]) or None
 
-    return {
-        "name": text_field("product_name"),
-        "image_url": text_field("image_url"),
-        "category": text_field("product_category"),
-        "subcategory": text_field("product_subcategory"),
-        "brand": text_field("brand"),
-        "attributes": attributes or None,
-    }
+    return (
+        {
+            "name": text_field("product_name"),
+            "image_url": text_field("image_url"),
+            "category": text_field("product_category"),
+            "subcategory": text_field("product_subcategory"),
+            "brand": text_field("brand"),
+            "attributes": attributes or None,
+        },
+        "accepted",
+    )
 
 
 def _load_tokenizer(adapter_path: Path) -> ChatTokenizer:
@@ -477,30 +535,108 @@ class ProductExtractor:
         # Transformers 5 can return a mapping here, which would yield string keys.
         assert all(isinstance(token_id, int) for token_id in prompt_ids)
         if truncated:
-            logger.warning("Truncated HTML for page %s", url)
+            logger.warning(
+                "Input HTML was truncated to fit the context window",
+                extra={
+                    "event": "inference.prompt_truncated",
+                    "context": {
+                        "page_id": page_id(url),
+                        "prompt_tokens": len(prompt_ids),
+                        "max_prompt_tokens": MAX_PROMPT_TOKENS,
+                    },
+                },
+            )
         return prompt_ids
 
     def _extract_page(self, page: PageContent) -> ProductResult:
         url = page["url"]
+        identifier = page_id(url)
         if page["html"] is None:
+            logger.warning(
+                "Page content is unavailable",
+                extra={
+                    "event": "inference.page_completed",
+                    "context": {"page_id": identifier, "outcome": "missing_html"},
+                },
+            )
             return _empty_result()
         try:
             prompt_ids = self._prompt_ids(url, page["html"])
         except ValueError:
-            logger.exception("Could not build a prompt for page %s", url)
+            logger.warning(
+                "Could not build an inference prompt",
+                extra={
+                    "event": "inference.page_completed",
+                    "context": {"page_id": identifier, "outcome": "prompt_rejected"},
+                },
+            )
             return _empty_result()
         try:
+            inference_started_at = time.monotonic()
             completion = self.model.generate(
                 prompt_ids, eos_token_id=self.tokenizer.eos_token_id
             )
         except RequestRejectedError:
-            logger.exception("Inference failed for page %s", url)
+            logger.warning(
+                "Inference request was rejected",
+                extra={
+                    "event": "inference.page_completed",
+                    "context": {
+                        "page_id": identifier,
+                        "outcome": "request_rejected",
+                        "prompt_tokens": len(prompt_ids),
+                        "inference_seconds": round(
+                            time.monotonic() - inference_started_at, 3
+                        ),
+                    },
+                },
+            )
             return _empty_result()
+        except InferenceServerError:
+            logger.error(
+                "Inference server failed",
+                extra={
+                    "event": "inference.server_failure",
+                    "context": {
+                        "page_id": identifier,
+                        "prompt_tokens": len(prompt_ids),
+                        "inference_seconds": round(
+                            time.monotonic() - inference_started_at, 3
+                        ),
+                    },
+                },
+            )
+            raise
         if completion["finish_reason"] == "length":
             logger.warning(
-                "Model output was cut off at %d tokens for page %s", MAX_NEW_TOKENS, url
+                "Model output reached the token limit",
+                extra={
+                    "event": "inference.output_truncated",
+                    "context": {
+                        "page_id": identifier,
+                        "max_new_tokens": MAX_NEW_TOKENS,
+                        "completion_tokens": completion["completion_tokens"],
+                    },
+                },
             )
-        return parse_product_response(completion["text"], url)
+        result, outcome = _parse_product_response(completion["text"], identifier)
+        logger.info(
+            "Inference page completed",
+            extra={
+                "event": "inference.page_completed",
+                "context": {
+                    "page_id": identifier,
+                    "outcome": outcome,
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": completion["completion_tokens"],
+                    "finish_reason": completion["finish_reason"],
+                    "inference_seconds": round(
+                        time.monotonic() - inference_started_at, 3
+                    ),
+                },
+            },
+        )
+        return result
 
     def extract(self, pages: Sequence[PageContent]) -> list[ProductResult]:
         """Return one product result per page, preserving input order.

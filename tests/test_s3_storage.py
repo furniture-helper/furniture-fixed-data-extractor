@@ -71,13 +71,19 @@ class S3StorageTests(unittest.TestCase):
             {"Error": {"Code": "NoSuchKey"}}, "GetObject"
         )
 
-        with patch("s3_storage.logger.exception"):
+        with patch("s3_storage.logger.warning") as log_warning:
             contents = retrieve_page_contents(
                 [page],
                 bucket_name="minimized-pages",
                 s3_client=cast(S3Client, s3_client),
             )
 
+        log_warning.assert_called_once()
+        self.assertEqual(
+            log_warning.call_args.kwargs["extra"]["context"]["reason"],
+            "missing_s3_object",
+        )
+        self.assertNotIn(page["url"], str(log_warning.call_args))
         self.assertEqual(
             contents,
             [{"url": "https://shop.example/unavailable", "html": None}],

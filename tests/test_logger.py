@@ -5,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from logger import JsonFormatter, _configured_log_level, logger
+from logger import JsonFormatter, _configured_log_level, logger, page_id
 
 
 class JsonFormatterTests(unittest.TestCase):
@@ -32,12 +32,25 @@ class JsonFormatterTests(unittest.TestCase):
             args=(),
             exc_info=None,
         )
+        record.event = "test.event"
+        record.context = {"page_id": "abc123", "count": 2}
 
         entry = json.loads(JsonFormatter().format(record))
 
         self.assertEqual(entry["level"], "warning")
         self.assertEqual(entry["message"], "A warning")
+        self.assertEqual(entry["event"], "test.event")
+        self.assertEqual(entry["context"], {"page_id": "abc123", "count": 2})
         self.assertTrue(entry["timestamp"].endswith("Z"))
+
+    def test_page_identifier_is_stable_and_does_not_expose_the_url(self) -> None:
+        url = "https://shop.example/private?token=not-for-logs"
+
+        identifier = page_id(url)
+
+        self.assertEqual(identifier, page_id(url))
+        self.assertEqual(len(identifier), 16)
+        self.assertNotIn(url, identifier)
 
     def test_logger_is_a_configured_singleton(self) -> None:
         self.assertIs(logger, logging.getLogger("product_data_extractor"))

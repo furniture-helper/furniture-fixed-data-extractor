@@ -1,5 +1,6 @@
 import os
 import re
+from collections.abc import Sequence
 from typing import Protocol, TypeAlias, TypedDict, cast
 
 import boto3
@@ -160,20 +161,31 @@ class ProductDatabase:
         attributes: JSONValue = None,
     ) -> None:
         """Insert or update a product result; omitted product fields are stored as NULL."""
-        parameters: ProductUpsertParameters = {
-            "url": url,
-            "name": name,
-            "image_url": image_url,
-            "category": category,
-            "subcategory": subcategory,
-            "brand": brand,
-            "attributes": attributes,
-        }
+        self.upsert_products(
+            [
+                {
+                    "url": url,
+                    "name": name,
+                    "image_url": image_url,
+                    "category": category,
+                    "subcategory": subcategory,
+                    "brand": brand,
+                    "attributes": attributes,
+                }
+            ]
+        )
+
+    def upsert_products(
+        self, products: Sequence[ProductUpsertParameters]
+    ) -> None:
+        """Insert or update a page chunk atomically."""
+        if not products:
+            return
         query = text(UPSERT_PRODUCT_SQL.format(schema=f'"{self.schema}"')).bindparams(
             bindparam("attributes", type_=JSONB)
         )
         with self._engine.begin() as connection:
-            connection.execute(query, parameters)
+            connection.execute(query, list(products))
 
     def close(self) -> None:
         self._engine.dispose()

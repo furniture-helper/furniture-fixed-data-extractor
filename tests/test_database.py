@@ -67,16 +67,46 @@ class ProductDatabaseTests(unittest.TestCase):
         self.assertIn("last_inferred_at = CURRENT_TIMESTAMP", str(query))
         self.assertEqual(
             parameters,
+            [
+                {
+                    "url": "https://shop.example/item",
+                    "name": None,
+                    "image_url": None,
+                    "category": None,
+                    "subcategory": "Sofas & Chairs",
+                    "brand": None,
+                    "attributes": {"color": "blue"},
+                }
+            ],
+        )
+
+    def test_upserts_a_chunk_in_one_transaction(self) -> None:
+        products = [
             {
-                "url": "https://shop.example/item",
+                "url": "https://shop.example/one",
+                "name": "One",
+                "image_url": None,
+                "category": None,
+                "subcategory": None,
+                "brand": None,
+                "attributes": None,
+            },
+            {
+                "url": "https://shop.example/two",
                 "name": None,
                 "image_url": None,
                 "category": None,
-                "subcategory": "Sofas & Chairs",
+                "subcategory": None,
                 "brand": None,
-                "attributes": {"color": "blue"},
+                "attributes": None,
             },
-        )
+        ]
+
+        self.database.upsert_products(products)
+
+        self.engine.begin.assert_called_once_with()
+        connection = self.engine.begin.return_value.__enter__.return_value
+        self.assertEqual(connection.execute.call_args.args[1], products)
 
     @patch("database.psycopg2.connect")
     def test_each_new_connection_uses_a_fresh_iam_token(

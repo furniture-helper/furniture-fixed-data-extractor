@@ -1,8 +1,14 @@
+import hashlib
 import json
 import logging
 import os
 import sys
 from datetime import datetime, timezone
+from typing import TypeAlias, TypeGuard
+
+
+LogContextValue: TypeAlias = str | int | float | bool | None
+LogContext: TypeAlias = dict[str, LogContextValue]
 
 
 _LOG_LEVELS: dict[str, int] = {
@@ -27,7 +33,7 @@ def _configured_log_level() -> int:
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        entry: dict[str, str] = {
+        entry: dict[str, object] = {
             "timestamp": (
                 datetime.fromtimestamp(record.created, timezone.utc)
                 .isoformat(timespec="milliseconds")
@@ -36,9 +42,28 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname.lower(),
             "message": record.getMessage(),
         }
+        event = getattr(record, "event", None)
+        if isinstance(event, str):
+            entry["event"] = event
+        context = getattr(record, "context", None)
+        if _is_log_context(context):
+            entry["context"] = context
         if record.exc_info:
             entry["exception"] = self.formatException(record.exc_info)
         return json.dumps(entry)
+
+
+def page_id(url: str) -> str:
+    """Return a stable opaque identifier for a page URL."""
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+
+
+def _is_log_context(value: object) -> TypeGuard[LogContext]:
+    return isinstance(value, dict) and all(
+        isinstance(key, str)
+        and (field is None or type(field) in (str, int, float, bool))
+        for key, field in value.items()
+    )
 
 
 logger = logging.getLogger("product_data_extractor")

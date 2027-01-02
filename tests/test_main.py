@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from inference import InferenceServerError
+from logger import page_id
 from main import main
 
 
@@ -48,25 +49,40 @@ class MainTests(unittest.TestCase):
             Bucket="minimized-pages", Key="pages/item.html"
         )
         log_info.assert_any_call(
-            "Retrieved minimized page content for %s (%d characters)",
-            "https://shop.example/item",
-            len("<html>product</html>"),
+            "Retrieved minimized page content",
+            extra={
+                "event": "page.content_retrieved",
+                "context": {
+                    "page_id": page_id("https://shop.example/item"),
+                    "html_characters": len("<html>product</html>"),
+                },
+            },
         )
         log_info.assert_any_call(
-            "Extracted product data for page %d/%d: %s",
-            1,
-            1,
-            "https://shop.example/item",
+            "Persisted product inference chunk",
+            extra={
+                "event": "database.chunk_committed",
+                "context": {
+                    "first_page": 1,
+                    "last_page": 1,
+                    "selected_pages": 1,
+                    "persisted_pages": 1,
+                },
+            },
         )
         mock_extractor_factory.assert_called_once()
-        database.upsert_product.assert_called_once_with(
-            "https://shop.example/item",
-            name="Chair",
-            image_url="https://shop.example/chair.jpg",
-            category="Furniture & Bedding",
-            subcategory="Sofas & Chairs",
-            brand="Example",
-            attributes={"color": "blue"},
+        database.upsert_products.assert_called_once_with(
+            [
+                {
+                    "url": "https://shop.example/item",
+                    "name": "Chair",
+                    "image_url": "https://shop.example/chair.jpg",
+                    "category": "Furniture & Bedding",
+                    "subcategory": "Sofas & Chairs",
+                    "brand": "Example",
+                    "attributes": {"color": "blue"},
+                }
+            ]
         )
         database.close.assert_called_once_with()
         extractor.close.assert_called_once_with()
@@ -101,9 +117,10 @@ class MainTests(unittest.TestCase):
         with self.assertRaises(InferenceServerError):
             main()
 
-        database.upsert_product.assert_called_once()
+        database.upsert_products.assert_called_once()
         self.assertEqual(
-            database.upsert_product.call_args.args[0], "https://shop.example/one"
+            database.upsert_products.call_args.args[0][0]["url"],
+            "https://shop.example/one",
         )
 
     @patch.dict(os.environ, {"MINIMIZED_HTML_BUCKET_NAME": "minimized-pages"})

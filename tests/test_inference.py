@@ -1,4 +1,5 @@
 import json
+import signal
 import shutil
 import tarfile
 import tempfile
@@ -28,6 +29,7 @@ from inference import (
     _load_tokenizer,
     parse_product_response,
 )
+from logger import page_id
 from s3_storage import PageContent
 from train_product_extraction_unsloth_qlora import OUTPUT_SCHEMA, build_messages
 
@@ -94,7 +96,11 @@ class FakeModel:
         page_url = prompt.splitlines()[0].removeprefix("Page URL: ")
         if page_url in self.failed_urls:
             raise RequestRejectedError("rejected")
-        return {"text": self.responses[page_url], "finish_reason": "stop"}
+        return {
+            "text": self.responses[page_url],
+            "finish_reason": "stop",
+            "completion_tokens": 4,
+        }
 
     def close(self) -> None:
         pass
@@ -142,6 +148,10 @@ class ModelLoadingTests(unittest.TestCase):
         self.assertIn("--quantization", command)
         self.assertEqual(command[command.index("--quantization") + 1], "bitsandbytes")
         self.assertIn("--enable-prefix-caching", command)
+        self.assertEqual(
+            command[command.index("--generation-config") + 1], "vllm"
+        )
+        self.assertIn("--disable-log-requests", command)
         self.assertIn(f"product-extractor={adapter_path}", command)
         self.assertEqual(command[command.index("--max-num-seqs") + 1], "3")
 
@@ -151,7 +161,10 @@ class VllmServeClientTests(unittest.TestCase):
         client = VllmServeClient(Path("base"), Path("adapter"), batch_size=1)
         response = MagicMock()
         response.__enter__.return_value.read.return_value = json.dumps(
-            {"choices": [{"text": ' {"a":1}\n', "finish_reason": "length"}]}
+            {
+                "choices": [{"text": ' {"a":1}\n', "finish_reason": "length"}],
+                "usage": {"completion_tokens": 2},
+            }
         ).encode("utf-8")
 
         with patch("inference.urlopen", return_value=response) as mock_urlopen:
@@ -159,7 +172,14 @@ class VllmServeClientTests(unittest.TestCase):
 
         request = mock_urlopen.call_args.args[0]
         payload = json.loads(request.data)
-        self.assertEqual(result, {"text": '{"a":1}', "finish_reason": "length"})
+        self.assertEqual(
+            result,
+            {
+                "text": '{"a":1}',
+                "finish_reason": "length",
+                "completion_tokens": 2,
+            },
+        )
         self.assertEqual(request.full_url, "http://127.0.0.1:8000/v1/completions")
         self.assertEqual(payload["model"], "product-extractor")
         self.assertEqual(payload["prompt"], [128000, 5])
@@ -167,6 +187,17 @@ class VllmServeClientTests(unittest.TestCase):
         self.assertEqual(payload["max_tokens"], 512)
         self.assertEqual(payload["temperature"], 0.0)
         self.assertEqual(payload["guided_json"], OUTPUT_SCHEMA)
+
+    def test_close_requests_graceful_shutdown_before_forcing_process_exit(self) -> None:
+        client = VllmServeClient(Path("base"), Path("adapter"), batch_size=1)
+        client.process = MagicMock()
+        client.process.poll.return_value = None
+
+        with patch("inference.os.name", "posix"):
+            client.close()
+
+        client.process.send_signal.assert_called_once_with(signal.SIGINT)
+        client.process.wait.assert_called_once_with(timeout=30)
 
     def test_separates_rejected_requests_from_server_failures(self) -> None:
         client = VllmServeClient(Path("base"), Path("adapter"), batch_size=1)
@@ -227,6 +258,23 @@ class ProductResponseTests(unittest.TestCase):
         expected = build_messages("https://shop.example/first", "<p>First</p>")
         self.assertIn([ord(c) for c in expected[1]["content"]], model.prompts)
 
+    def test_logs_page_outcome_and_token_counts_without_logging_the_url(self) -> None:
+        url = "https://shop.example/private?token=not-for-logs"
+        model = FakeModel({url: model_output("Chair")})
+
+        with patch("inference.logger.info") as log_info:
+            make_extractor(model).extract([{"url": url, "html": "<p>Chair</p>"}])
+
+        log_info.assert_called_once()
+        args, kwargs = log_info.call_args
+        self.assertEqual(args, ("Inference page completed",))
+        self.assertEqual(kwargs["extra"]["event"], "inference.page_completed")
+        context = kwargs["extra"]["context"]
+        self.assertEqual(context["page_id"], page_id(url))
+        self.assertEqual(context["outcome"], "accepted")
+        self.assertEqual(context["completion_tokens"], 4)
+        self.assertNotIn(url, json.dumps(kwargs))
+
     def test_rejected_page_is_null_without_rerunning_the_others(self) -> None:
         model = FakeModel(
             {"https://shop.example/second": model_output("Second")},
@@ -237,7 +285,7 @@ class ProductResponseTests(unittest.TestCase):
             {"url": "https://shop.example/second", "html": "<p>Second</p>"},
         ]
 
-        with patch("inference.logger.exception"):
+        with patch("inference.logger.warning"):
             results = make_extractor(model, batch_size=2).extract(pages)
 
         self.assertEqual([result["name"] for result in results], [None, "Second"])
@@ -264,7 +312,10 @@ class ProductResponseTests(unittest.TestCase):
         self.assertEqual(results[0]["name"], "Long")
         self.assertEqual(len(model.prompts[0]), MAX_PROMPT_TOKENS)
         self.assertEqual(MAX_PROMPT_TOKENS, 7680)
-        log_warning.assert_called_once_with("Truncated HTML for page %s", url)
+        args, kwargs = log_warning.call_args
+        self.assertEqual(args, ("Input HTML was truncated to fit the context window",))
+        self.assertEqual(kwargs["extra"]["event"], "inference.prompt_truncated")
+        self.assertEqual(kwargs["extra"]["context"]["page_id"], page_id(url))
 
     def test_uses_cached_adapter_without_downloading_archive(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

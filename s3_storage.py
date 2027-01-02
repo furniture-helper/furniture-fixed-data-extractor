@@ -6,7 +6,7 @@ from typing import Protocol, TypedDict
 from botocore.exceptions import ClientError
 
 from database import PageToProcess
-from logger import logger
+from logger import logger, page_id
 
 
 class S3Body(Protocol):
@@ -42,9 +42,27 @@ def _download_page(
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") != "NoSuchKey":
             raise
-        logger.exception("Minimized page is missing for %s", page["url"])
+        logger.warning(
+            "Minimized page object is missing",
+            extra={
+                "event": "page.content_unavailable",
+                "context": {
+                    "page_id": page_id(page["url"]),
+                    "reason": "missing_s3_object",
+                },
+            },
+        )
     except UnicodeDecodeError:
-        logger.exception("Minimized page is not UTF-8 for %s", page["url"])
+        logger.warning(
+            "Minimized page object could not be decoded",
+            extra={
+                "event": "page.content_unavailable",
+                "context": {
+                    "page_id": page_id(page["url"]),
+                    "reason": "invalid_utf8",
+                },
+            },
+        )
     return {"url": page["url"], "html": None}
 
 
