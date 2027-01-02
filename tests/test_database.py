@@ -50,6 +50,7 @@ class ProductDatabaseTests(unittest.TestCase):
         self.assertIn("minimized_pages", query)
         self.assertIn("NOT EXISTS", query)
         self.assertIn("pc.type = 'product'", query)
+        self.assertIn("p.is_active = TRUE", query)
         self.assertEqual(connection.execute.call_args.args[1], {"limit": 25})
 
     def test_upserts_null_fields_and_updates_inference_timestamp(self) -> None:
